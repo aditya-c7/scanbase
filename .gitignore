@@ -4,7 +4,7 @@ dist/
 *.test
 *.out
 coverage.*
-faultline-report.*
+scanbase-report.*
 .idea/
 .vscode/
 *.swp

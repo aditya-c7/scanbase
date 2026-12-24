@@ -1,6 +1,6 @@
 <div align="center">
 
-# faultline
+# scanbase
 
 ### Terminal Security & Bug Audit Tool
 
@@ -17,36 +17,36 @@
 
 ## What it does
 
-`faultline` is a single-binary Go CLI and interactive terminal tool that audits codebases for security vulnerabilities, concurrency bugs, leaked secrets, vulnerable dependencies, and supply-chain risks.
+`scanbase` is a single-binary Go CLI and interactive terminal tool that audits codebases for security vulnerabilities, concurrency bugs, leaked secrets, vulnerable dependencies, and supply-chain risks.
 
 Every finding carries concrete evidence, a confidence tier (`confirmed`, `likely`, `review`, `suppressed`), reachability status, and an additive `0-1000` priority score. Test fixtures, placeholder secrets, comments, and constant-literal calls are downgraded to `review` instead of inflating critical counts.
 
 ## Install & run
 
 ```bash
-git clone https://github.com/aditya-c7/sec-audit.git
-cd sec-audit
-go build -o faultline ./cmd/faultline
+git clone https://github.com/aditya-c7/scanbase.git
+cd scanbase
+go build -o scanbase ./cmd/scanbase
 ```
 
 ```bash
 # Open the interactive terminal shell
-./faultline
+./scanbase
 
 # Scan a repository with lockfile CVE lookup and git-history secret checks
-./faultline scan . --osv --git-history
+./scanbase scan . --osv --git-history
 
 # Export executive audit reports
-./faultline scan . --osv --format html > audit-report.html
-./faultline scan . --osv --format md > audit-report.md
+./scanbase scan . --osv --format html > audit-report.html
+./scanbase scan . --osv --format md > audit-report.md
 
 # Run against the bundled vulnerable sample
-./faultline demo
+./scanbase demo
 ```
 
 ## Interactive shell
 
-Run `./faultline` or `./faultline shell .` and type `/` for command completion.
+Run `./scanbase` or `./scanbase shell .` and type `/` for command completion.
 
 | Command | Action |
 |---|---|
@@ -58,7 +58,7 @@ Run `./faultline` or `./faultline shell .` and type `/` for command completion.
 
 ## What it checks
 
-| Area | What faultline checks |
+| Area | What scanbase checks |
 |---|---|
 | Go AST & taint | Inter-procedural SQLi, command injection, path traversal, SSRF, XSS, open redirect, JWT/TLS/crypto flaws, goroutine and context leaks, Slowloris, unchecked errors |
 | JS, TS & Python | Comment- and import-aware checks for `child_process`, `eval`, `new Function`, SQL interpolation, unsafe CORS/TLS, `pickle`, `yaml.load`, `shell=True` |
@@ -72,14 +72,14 @@ Run `./faultline` or `./faultline shell .` and type `/` for command completion.
 
 ```bash
 # Gate PRs on new High+ issues and upload SARIF
-faultline scan . --diff main --fail-on high --format sarif > faultline.sarif
+scanbase scan . --diff main --fail-on high --format sarif > scanbase.sarif
 
 # Save and compare against a baseline
-faultline scan . --save-baseline .faultline-baseline.json
-faultline scan . --baseline .faultline-baseline.json --fail-on high
+scanbase scan . --save-baseline .scanbase-baseline.json
+scanbase scan . --baseline .scanbase-baseline.json --fail-on high
 ```
 
-Use `.faultline.yaml` for `ignore_paths`, `disable_rules`, `custom_rules`, and custom `taint` sources/sinks. Suppress a single line with `// faultline-ignore RULE -- reason`.
+Use `.scanbase.yaml` for `ignore_paths`, `disable_rules`, `custom_rules`, and custom `taint` sources/sinks. Suppress a single line with `// scanbase-ignore RULE -- reason`.
 
 ## Tech stack
 

@@ -9,7 +9,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Config is loaded from .faultline.yaml.
+// Config is loaded from .scanbase.yaml.
 type Config struct {
 	IgnorePaths  []string     `yaml:"ignore_paths"`
 	DisableRules []string     `yaml:"disable_rules"`
@@ -33,19 +33,19 @@ type TaintConfig struct {
 	Sinks   []string `yaml:"sinks"`
 }
 
-// LoadConfig reads .faultline.yaml from root if present.
+// LoadConfig reads .scanbase.yaml from root if present.
 func LoadConfig(root string) (Config, error) {
 	var cfg Config
 	candidates := []string{
-		filepath.Join(root, ".faultline.yaml"),
-		filepath.Join(root, ".faultline.yml"),
+		filepath.Join(root, ".scanbase.yaml"),
+		filepath.Join(root, ".scanbase.yml"),
 	}
 	info, err := os.Stat(root)
 	if err == nil && !info.IsDir() {
 		dir := filepath.Dir(root)
 		candidates = []string{
-			filepath.Join(dir, ".faultline.yaml"),
-			filepath.Join(dir, ".faultline.yml"),
+			filepath.Join(dir, ".scanbase.yaml"),
+			filepath.Join(dir, ".scanbase.yml"),
 		}
 	}
 	for _, p := range candidates {

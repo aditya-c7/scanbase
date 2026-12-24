@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/demo"
+	"github.com/aditya-c7/scanbase/internal/demo"
 )
 
 func TestDemoCatchesToxicCombos(t *testing.T) {

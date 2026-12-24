@@ -3,8 +3,8 @@ package combo
 import (
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/finding"
-	"github.com/aditya-c7/faultline/internal/surface"
+	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/surface"
 )
 
 // Find correlates findings and exposure signals into toxic combinations.

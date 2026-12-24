@@ -38,16 +38,16 @@ type Ignore struct {
 	Reason string
 }
 
-// ParseIgnore extracts faultline-ignore / faultline:ignore from a source line.
+// ParseIgnore extracts scanbase-ignore / scanbase:ignore from a source line.
 func ParseIgnore(line string) (Ignore, bool) {
 	low := strings.ToLower(line)
-	idx := strings.Index(low, "faultline-ignore")
+	idx := strings.Index(low, "scanbase-ignore")
 	legacy := false
 	if idx < 0 {
-		idx = strings.Index(low, "faultline:ignore")
+		idx = strings.Index(low, "scanbase:ignore")
 		legacy = idx >= 0
 		if idx < 0 {
-			idx = strings.Index(low, "faultline: ignore")
+			idx = strings.Index(low, "scanbase: ignore")
 			legacy = idx >= 0
 		}
 	}
@@ -76,7 +76,7 @@ func ParseIgnore(line string) (Ignore, bool) {
 	return ig, true
 }
 
-// HasIgnore reports whether line or the previous line contains a faultline ignore comment.
+// HasIgnore reports whether line or the previous line contains a scanbase ignore comment.
 func HasIgnore(lines []string, line int) bool {
 	_, ok := IgnoreFor(lines, line, "")
 	return ok

@@ -38,7 +38,7 @@ func Extract(dest string) error {
 
 // Materialize extracts the sample into a temp directory and returns its path.
 func Materialize() (string, error) {
-	dir, err := os.MkdirTemp("", "faultline-demo-*")
+	dir, err := os.MkdirTemp("", "scanbase-demo-*")
 	if err != nil {
 		return "", err
 	}
@@ -51,5 +51,5 @@ func Materialize() (string, error) {
 
 // Banner is printed before a demo scan.
 func Banner(dir string) string {
-	return fmt.Sprintf("faultline demo  scanning bundled vulnerable sample at %s", dir)
+	return fmt.Sprintf("scanbase demo  scanning bundled vulnerable sample at %s", dir)
 }

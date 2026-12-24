@@ -7,16 +7,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aditya-c7/faultline/internal/combo"
-	"github.com/aditya-c7/faultline/internal/finding"
-	"github.com/aditya-c7/faultline/internal/gitdiff"
-	"github.com/aditya-c7/faultline/internal/golang"
-	"github.com/aditya-c7/faultline/internal/osv"
-	"github.com/aditya-c7/faultline/internal/polyglot"
-	"github.com/aditya-c7/faultline/internal/reach"
-	"github.com/aditya-c7/faultline/internal/secrets"
-	"github.com/aditya-c7/faultline/internal/supply"
-	"github.com/aditya-c7/faultline/internal/surface"
+	"github.com/aditya-c7/scanbase/internal/combo"
+	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/gitdiff"
+	"github.com/aditya-c7/scanbase/internal/golang"
+	"github.com/aditya-c7/scanbase/internal/osv"
+	"github.com/aditya-c7/scanbase/internal/polyglot"
+	"github.com/aditya-c7/scanbase/internal/reach"
+	"github.com/aditya-c7/scanbase/internal/secrets"
+	"github.com/aditya-c7/scanbase/internal/supply"
+	"github.com/aditya-c7/scanbase/internal/surface"
 )
 
 // ScanOptions controls a scan.
@@ -267,7 +267,7 @@ func postPass(fs []Finding, lines map[string][]string, surf surface.Report) {
 		}
 		f.Priority = finding.ScorePriority(*f, exposed, f.Category == finding.CatToxic)
 		if f.VerifyCommand == "" {
-			f.VerifyCommand = "faultline scan " + f.File
+			f.VerifyCommand = "scanbase scan " + f.File
 		}
 		if f.FixDiff == "" && f.Remediation != "" {
 			f.FixDiff = "# " + f.Remediation

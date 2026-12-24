@@ -31,7 +31,7 @@ func TestBaselineRoundTrip(t *testing.T) {
 func TestConfigCustomRule(t *testing.T) {
 	dir := t.TempDir()
 	cfg := "custom_rules:\n  - id: custom.todo\n    pattern: DANGERZONE\n    severity: high\n    message: nope\n"
-	if err := os.WriteFile(filepath.Join(dir, ".faultline.yaml"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".scanbase.yaml"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello DANGERZONE\n"), 0o644); err != nil {

@@ -1,6 +1,6 @@
 package engine
 
-import "github.com/aditya-c7/faultline/internal/finding"
+import "github.com/aditya-c7/scanbase/internal/finding"
 
 type Severity = finding.Severity
 type Confidence = finding.Confidence

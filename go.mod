@@ -1,4 +1,4 @@
-module github.com/aditya-c7/faultline
+module github.com/aditya-c7/scanbase
 
 go 1.22.2
 
