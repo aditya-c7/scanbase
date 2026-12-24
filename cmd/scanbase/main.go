@@ -189,6 +189,7 @@ func cmdScan(args []string, interactive bool) int {
 	color := fs.String("color", "auto", "auto|always|never")
 	noColor := fs.Bool("no-color", false, "same as --color never")
 	showSuppressed := fs.Bool("show-suppressed", false, "include inline-suppressed findings")
+	allowIncomplete := fs.Bool("allow-incomplete", false, "do not fail closed when the scan could not examine every input")
 	includeUnreach := fs.Bool("include-unreachable", false, "let unreachable findings trigger --fail-on")
 	verifyFlag := fs.Bool("verify-secrets", false, "send found credentials to their provider to check if they are live (read-only)")
 	offline := fs.Bool("offline", false, "no network: use cached advisory data only")
@@ -308,7 +309,18 @@ func cmdScan(args []string, interactive bool) int {
 			return exitPolicy
 		}
 	}
+	if res.IsIncomplete() && !*allowIncomplete && (failSev != "" || *maxFindings >= 0) {
+		fmt.Fprintf(stderr, "scan incomplete: %s\n", incompleteSummary(res))
+		return exitScan
+	}
 	return exitOK
+}
+
+func incompleteSummary(res engine.ScanResult) string {
+	if len(res.Incomplete) == 0 {
+		return "unknown"
+	}
+	return res.Incomplete[0].Component + ": " + res.Incomplete[0].Reason
 }
 
 func cmdDemo(args []string) int {
@@ -401,6 +413,7 @@ Scan flags:
   --verbose
   --color auto|always|never
   --include-unreachable
+  --allow-incomplete    do not exit 3 when a gated scan is incomplete
 
 Fix flags:
   --apply               write safe fixes (backups in .scanbase-backup/)

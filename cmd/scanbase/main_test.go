@@ -103,6 +103,12 @@ func TestLargeFileWarns(t *testing.T) {
 	if !strings.Contains(out, "not scanned: big.js (larger than 5 MiB)") || strings.Contains(out, "not scanned: mid.go") {
 		t.Fatal(out[:min(len(out), 1500)])
 	}
+	if code, _, errs := cli(t, "scan", dir, "--fail-on", "high"); code != exitScan {
+		t.Fatalf("oversize gated scan must exit 3, got %d %s", code, errs)
+	}
+	if code, _, _ := cli(t, "scan", dir, "--fail-on", "high", "--allow-incomplete"); code != exitOK {
+		t.Fatalf("--allow-incomplete should pass, got %d", code)
+	}
 }
 
 func TestBaselineCreateCompare(t *testing.T) {

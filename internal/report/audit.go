@@ -79,6 +79,10 @@ func BuildAudit(res engine.ScanResult) Audit {
 	}
 	counts := engine.Counts(graded)
 	grade, why := gradeFrom(residual, counts)
+	if res.IsIncomplete() {
+		grade = ""
+		why = "Scan incomplete: no grade is assigned until every input is examined."
+	}
 	return Audit{
 		Grade:    grade,
 		Residual: residual,

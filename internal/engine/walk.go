@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/aditya-c7/scanbase/internal/gitdiff"
 )
 
 const (
@@ -25,10 +27,7 @@ var defaultSkipDirs = map[string]bool{
 	"vendor":           true,
 	"node_modules":     true,
 	"dist":             true,
-	"build":            true,
-	"bin":              true,
 	".idea":            true,
-	".vscode":          true,
 	"__pycache__":      true,
 	".venv":            true,
 	"venv":             true,
@@ -140,6 +139,7 @@ func Walk(opts WalkOptions) ([]File, error) {
 			gi = loadGitignore(filepath.Dir(root))
 		}
 	}
+	tracked := trackedFiles(root)
 
 	var paths []string
 	add := func(path string) error {
@@ -173,6 +173,9 @@ func Walk(opts WalkOptions) ([]File, error) {
 			return nil, skip
 		}
 		if IsBinary(data) {
+			if sourceExt(rel) {
+				return nil, &SkippedFile{Path: rel, Reason: "binary"}
+			}
 			return nil, nil
 		}
 		return &File{Path: path, Rel: rel, Content: data, Lines: Lines(data)}, nil
@@ -211,7 +214,7 @@ func Walk(opts WalkOptions) ([]File, error) {
 		}
 		relSlash := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if path != root && defaultSkipDirs[d.Name()] {
+			if path != root && skipDir(d.Name(), relSlash, gi, opts.RespectGitignore, tracked) {
 				return filepath.SkipDir
 			}
 			if opts.SkipDemo && (relSlash == "internal/demo" || strings.HasPrefix(relSlash, "internal/demo/")) {
@@ -229,7 +232,7 @@ func Walk(opts WalkOptions) ([]File, error) {
 			return nil // never block on pipes or devices
 		}
 		if d.Type()&os.ModeSymlink != 0 {
-			if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+			if _, ok := resolveScanSymlink(root, relSlash); !ok {
 				return nil
 			}
 		}
@@ -239,6 +242,48 @@ func Walk(opts WalkOptions) ([]File, error) {
 		return nil, err
 	}
 	return readAll(), nil
+}
+
+var generatedDirs = map[string]bool{"bin": true, "build": true, "target": true}
+
+func skipDir(name, rel string, gi gitignore, respect bool, tracked map[string]bool) bool {
+	if defaultSkipDirs[name] {
+		return true
+	}
+	if !generatedDirs[name] {
+		return false
+	}
+	if respect && gi.ignored(rel, true) {
+		return true
+	}
+	if tracked == nil {
+		return true
+	}
+	prefix := rel + "/"
+	for p := range tracked {
+		if p == rel || strings.HasPrefix(p, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+func trackedFiles(root string) map[string]bool {
+	listing, err := gitdiff.Git(root, "ls-files", "-z")
+	if err != nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, p := range strings.Split(listing, "\x00") {
+		if p != "" {
+			out[filepath.ToSlash(p)] = true
+		}
+	}
+	return out
+}
+
+func resolveScanSymlink(root, rel string) (string, bool) {
+	return gitdiff.ResolveWorktreeSymlink(root, rel)
 }
 
 // ShouldScanDemo reports whether root itself is the demo tree.

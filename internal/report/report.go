@@ -94,18 +94,19 @@ func writeJSON(w io.Writer, res engine.ScanResult) error {
 	enc.SetEscapeHTML(false)
 	a := BuildAudit(res)
 	out := map[string]any{
-		"tool":     "scanbase",
-		"version":  Version,
-		"root":     res.Root,
-		"files":    res.Files,
-		"duration": res.Duration.String(),
-		"grade":    a.Grade,
-		"risk":     a.Risk,
-		"counts":   engine.Counts(res.Findings),
-		"warnings": res.Warnings,
-		"surface":  res.Surface,
-		"phases":   res.Phases,
-		"findings": clean(res.Findings),
+		"tool":       "scanbase",
+		"version":    Version,
+		"root":       res.Root,
+		"files":      res.Files,
+		"duration":   res.Duration.String(),
+		"grade":      gradeJSON(res, a.Grade),
+		"incomplete": res.Incomplete,
+		"risk":       a.Risk,
+		"counts":     engine.Counts(res.Findings),
+		"warnings":   res.Warnings,
+		"surface":    res.Surface,
+		"phases":     res.Phases,
+		"findings":   clean(res.Findings),
 	}
 	if res.Diff != nil {
 		out["diff"] = res.Diff
@@ -152,8 +153,19 @@ func DiffLine(res engine.ScanResult) string {
 func Summary(res engine.ScanResult) string {
 	a := BuildAudit(res)
 	t := tiers(res.Findings)
+	grade := a.Grade
+	if res.IsIncomplete() {
+		grade = "incomplete"
+	}
 	return fmt.Sprintf("Grade %s  risk %d/100  confirmed %d  likely %d  review %d  suppressed %d  files %d  findings %d  %s",
-		a.Grade, a.Risk, t.confirmed, t.likely, t.review, t.suppressed, res.Files, len(res.Findings), res.Duration.Round(time.Millisecond))
+		grade, a.Risk, t.confirmed, t.likely, t.review, t.suppressed, res.Files, len(res.Findings), res.Duration.Round(time.Millisecond))
+}
+
+func gradeJSON(res engine.ScanResult, grade string) any {
+	if res.IsIncomplete() {
+		return nil
+	}
+	return grade
 }
 
 func writeText(w io.Writer, res engine.ScanResult, o Options) error {
@@ -169,8 +181,12 @@ func writeText(w io.Writer, res engine.ScanResult, o Options) error {
 	if i := strings.Index(summary, "  suppressed "); i >= 0 && width < 120 {
 		// Narrow terminals keep the grade line short.
 		t := tiers(res.Findings)
+		grade := a.Grade
+		if res.IsIncomplete() {
+			grade = "incomplete"
+		}
 		summary = fmt.Sprintf("Grade %s  risk %d/100  confirmed %d  likely %d  review %d  files %d  %s",
-			a.Grade, a.Risk, t.confirmed, t.likely, t.review, res.Files, res.Duration.Round(time.Millisecond))
+			grade, a.Risk, t.confirmed, t.likely, t.review, res.Files, res.Duration.Round(time.Millisecond))
 	}
 	fmt.Fprintln(&b, "  "+summary)
 	count := func(code, name string, n int) string {

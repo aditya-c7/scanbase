@@ -1,11 +1,8 @@
 package gitdiff
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -18,24 +15,13 @@ var ErrDiff = errors.New("diff mode unavailable")
 
 // Changes is the set of changed lines, keyed by scan-root relative path.
 type Changes struct {
-	Lines     ChangedLines
-	Ref       string
-	MergeBase string
-	Staged    bool
-	Warnings  []string
-}
-
-// Git runs git in dir with repository-configured hooks for helpers disabled.
-func Git(dir string, args ...string) (string, error) {
-	full := append([]string{"-C", dir, "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false"}, args...)
-	cmd := exec.Command("git", full...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.String(), nil
+	Lines      ChangedLines
+	Ref        string
+	MergeBase  string
+	Staged     bool
+	Warnings   []string
+	Incomplete bool
+	Renames    map[string]string // old path -> new path
 }
 
 func resolve(dir, ref string) (string, error) {
@@ -65,6 +51,7 @@ func Collect(dir, ref string, staged bool) (*Changes, error) {
 		base, err := Git(dir, "merge-base", sha, "HEAD")
 		if err != nil {
 			c.Warnings = append(c.Warnings, fmt.Sprintf("no merge base with %s (shallow clone?); comparing with %s directly", ref, ref))
+			c.Incomplete = true
 			base = sha
 		}
 		c.MergeBase = strings.TrimSpace(base)
@@ -75,6 +62,7 @@ func Collect(dir, ref string, staged bool) (*Changes, error) {
 		return nil, fmt.Errorf("%w: %v", ErrDiff, err)
 	}
 	c.Lines = ParseUnified(out)
+	c.Renames = parseRenames(dir, staged, c.MergeBase)
 	if !staged {
 		others, err := Git(dir, "ls-files", "--others", "--exclude-standard", "-z")
 		if err != nil {
@@ -89,6 +77,27 @@ func Collect(dir, ref string, staged bool) (*Changes, error) {
 	return c, nil
 }
 
+func parseRenames(dir string, staged bool, mergeBase string) map[string]string {
+	args := []string{"diff", "--name-status", "-M", "--no-ext-diff", "--no-textconv", "--relative"}
+	if staged {
+		args = append(args, "--cached")
+	} else if mergeBase != "" {
+		args = append(args, mergeBase)
+	}
+	out, err := Git(dir, append(args, "--")...)
+	if err != nil {
+		return nil
+	}
+	renames := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) == 3 && strings.HasPrefix(fields[0], "R") {
+			renames[filepath.ToSlash(fields[1])] = filepath.ToSlash(fields[2])
+		}
+	}
+	return renames
+}
+
 // Prefix returns dir relative to the repository top level ("" at the top).
 func Prefix(dir string) string {
 	out, err := Git(dir, "rev-parse", "--show-prefix")
@@ -96,29 +105,4 @@ func Prefix(dir string) string {
 		return ""
 	}
 	return strings.TrimSpace(out)
-}
-
-// MaterializeIndex writes the staged tree to a temporary directory and returns
-// the directory matching dir, so staged scans never see unstaged edits.
-func MaterializeIndex(dir string) (string, func(), error) {
-	top, err := Git(dir, "rev-parse", "--show-toplevel")
-	if err != nil {
-		return "", nil, fmt.Errorf("%w: %s is not a git repository", ErrDiff, dir)
-	}
-	prefix := Prefix(dir)
-	tmp, err := os.MkdirTemp("", "scanbase-index-*")
-	if err != nil {
-		return "", nil, err
-	}
-	cleanup := func() { _ = os.RemoveAll(tmp) }
-	if _, err := Git(strings.TrimSpace(top), "checkout-index", "--all", "--prefix="+tmp+string(filepath.Separator)); err != nil {
-		cleanup()
-		return "", nil, fmt.Errorf("%w: %v", ErrDiff, err)
-	}
-	sub := filepath.Join(tmp, filepath.FromSlash(prefix))
-	if err := os.MkdirAll(sub, 0o700); err != nil {
-		cleanup()
-		return "", nil, err
-	}
-	return sub, cleanup, nil
 }
