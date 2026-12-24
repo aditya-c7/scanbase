@@ -57,6 +57,10 @@ func ScanText(path string, text string) []finding.Finding {
 
 // ScanMatches is ScanFile that also returns the matched values.
 func ScanMatches(path string, src []byte) []Match {
+	return scanMatches(path, src, true)
+}
+
+func scanMatches(path string, src []byte, decode bool) []Match {
 	if skipPath(path) {
 		return nil
 	}
@@ -122,6 +126,7 @@ func ScanMatches(path string, src []byte) []Match {
 			f.Evidence = append(f.Evidence, v.note)
 		}
 		downgradeSecret(&f, path, line, value)
+		confirmGate(&f, path, value)
 		if c := note(n, value); c != "" {
 			f.Evidence = append(f.Evidence, c)
 		}
@@ -220,6 +225,9 @@ func ScanMatches(path string, src []byte) []Match {
 				val, "assignment to "+kw+" identifier, entropy "+strconv.FormatFloat(h, 'f', 2, 64))
 		}
 	}
+	if decode {
+		out = append(out, decodePass(path, lines, out)...)
+	}
 	return out
 }
 
@@ -249,8 +257,39 @@ func applyIgnore(f *finding.Finding, lines []string, n int) {
 	}
 }
 
+func fixturePath(path string) bool {
+	p := strings.ToLower(filepath.ToSlash(path))
+	for _, s := range []string{"/testdata/", "/examples/", "/example/", "/integration/", "/cmd/generate/", "/rules/", "/fixtures/"} {
+		if strings.Contains(p, s) || strings.HasPrefix(p, strings.TrimPrefix(s, "/")) {
+			return true
+		}
+	}
+	return finding.TestPath(path)
+}
+
+func confirmGate(f *finding.Finding, path, val string) {
+	if f.Tier == finding.TierReview || f.Tier == finding.TierSuppressed {
+		return
+	}
+	if fixturePath(path) {
+		f.Tier = finding.TierReview
+		f.Confidence = finding.ConfidenceLow
+		f.Evidence = append(f.Evidence, "fixture or sample path")
+		return
+	}
+	confirmed := f.Verification == VerifyLive || ValidChecksum(val) || (f.RuleID == "secret.pem" && !fixturePath(path))
+	if strings.Contains(strings.Join(f.Evidence, " "), "checksum is valid") {
+		confirmed = true
+	}
+	if !confirmed && f.RuleID != "secret.pem" {
+		f.Confidence = finding.ConfidenceMedium
+		f.Tier = finding.TierLikely
+		f.Evidence = append(f.Evidence, "not confirmed: checksum or live verification missing")
+	}
+}
+
 func downgradeSecret(f *finding.Finding, path, line, val string) {
-	if finding.TestPath(path) {
+	if finding.TestPath(path) || fixturePath(path) {
 		f.Tier = finding.TierReview
 		f.Confidence = finding.ConfidenceLow
 		f.Reachability = finding.ReachTestOnly

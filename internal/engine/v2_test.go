@@ -25,10 +25,13 @@ func TestDemoCatchesToxicCombos(t *testing.T) {
 			t.Fatalf("finding missing evidence: %#v", f)
 		}
 	}
-	for _, id := range []string{"js.child-process", "js.eval", "secret.aws-akia", "combo.unauth-injection", "combo.install-unpinned", "combo.weak-jwt-auth"} {
+	for _, id := range []string{"js.child-process", "js.eval", "secret.aws-akia", "combo.unauth-injection", "combo.install-unpinned"} {
 		if !got[id] {
 			t.Errorf("demo missing %s", id)
 		}
+	}
+	if got["combo.weak-jwt-auth"] {
+		t.Error("demo must not join a Go JWT finding to a JS login route in another service")
 	}
 	// A secret that merely sits in a repo with a listening app is not an attack path.
 	if got["combo.public-secret"] {

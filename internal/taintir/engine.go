@@ -372,11 +372,37 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 			if arg != "" && recv != "" && !e.isTainted(recv, sc) {
 				*out = append(*out, guard{arg, SanAll, pos})
 			}
+		case "test":
+			// /^[a-z]+$/.test(x) allowlists x when the pattern is fully anchored
+			// and the flags cannot widen the match.
+			if recv != "" {
+				return
+			}
+			lit := ""
+			if callee.Kid(0) != nil {
+				lit = callee.Kid(0).Text
+			}
+			argName := rootName(c.Kid(1))
+			if argName == "" {
+				return
+			}
+			shell, pathOK := regexGuard(lit)
+			san := San(0)
+			if shell {
+				san |= SanShell
+			}
+			if pathOK {
+				san |= SanPath
+			}
+			if san != 0 {
+				*out = append(*out, guard{argName, san, pos})
+			}
+			return
 		case "startsWith", "startswith":
 			if recv == "" {
 				return
 			}
-			san := SanPath
+			san := San(0)
 			if a := c.Kid(1); a != nil && a.Kind == KString {
 				if FixedHostPrefix(a.Text) {
 					san |= SanSSRF | SanRedirect
@@ -384,6 +410,14 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 				if a.Text == "/" {
 					san = SanRedirect
 				}
+				if pathPrefixSafe(a.Text) {
+					san |= SanPath
+				}
+			} else if a := c.Kid(1); a != nil && pathPrefixNode(a) {
+				san |= SanPath
+			}
+			if san&SanPath == 0 {
+				e.Mark("weak-path:" + recv)
 			}
 			*out = append(*out, guard{recv, san, pos})
 		case "isdigit", "isalnum", "isnumeric":
@@ -396,6 +430,30 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 			}
 		}
 	}
+}
+
+func pathPrefixSafe(s string) bool {
+	return strings.HasSuffix(s, "/") || strings.HasSuffix(s, "\\")
+}
+
+func pathPrefixNode(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Kind == KString {
+		return pathPrefixSafe(n.Text)
+	}
+	if n.Kind == KConcat || n.Kind == KOther {
+		for _, k := range n.Kids {
+			if k != nil && (k.Kind == KString && pathPrefixSafe(k.Text) || strings.Contains(k.Name, "sep") || k.Name == "sep") {
+				return true
+			}
+		}
+	}
+	if n.Kind == KMember && (n.Name == "sep" || strings.HasSuffix(n.Name, "sep")) {
+		return true
+	}
+	return false
 }
 
 func (e *Engine) isTainted(name string, sc *scope) bool {

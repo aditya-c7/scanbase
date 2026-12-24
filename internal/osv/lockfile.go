@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Inventory is the deterministic dependency inventory of a source tree.
@@ -16,6 +18,8 @@ type Inventory struct {
 	Locked []Package
 	// Drifts holds at most one grouped disagreement per lockfile pair.
 	Drifts []Drift
+	// ParseErrors lists lockfiles that could not be parsed.
+	ParseErrors []string
 }
 
 // Drift is a grouped disagreement between two lockfiles of one project.
@@ -116,6 +120,9 @@ func ResolveInventory(files []Manifest) Inventory {
 		parsed := map[string][]Package{}
 		var used []string
 		for _, rel := range rs {
+			if err := lockfileParseError(proj[rel]); err != "" {
+				inv.ParseErrors = append(inv.ParseErrors, err)
+			}
 			pkgs := parseLock(proj, rel)
 			for i := range pkgs {
 				pkgs[i].Lockfile = path.Base(rel)
@@ -407,4 +414,28 @@ func parseLock(proj project, rel string) []Package {
 		return parseGoSum(f)
 	}
 	return nil
+}
+
+func lockfileParseError(f Manifest) string {
+	if len(bytesTrim(f.Content)) == 0 {
+		return ""
+	}
+	base := path.Base(f.Rel)
+	switch base {
+	case "package-lock.json", "npm-shrinkwrap.json", "Pipfile.lock":
+		var v any
+		if err := json.Unmarshal(f.Content, &v); err != nil {
+			return f.Rel + ": " + err.Error()
+		}
+	case "pnpm-lock.yaml":
+		var v any
+		if err := yaml.Unmarshal(f.Content, &v); err != nil {
+			return f.Rel + ": " + err.Error()
+		}
+	}
+	return ""
+}
+
+func bytesTrim(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
 }

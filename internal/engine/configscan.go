@@ -6,11 +6,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/aditya-c7/scanbase/internal/agentcfg"
 	"github.com/aditya-c7/scanbase/internal/cfgparse"
 	"github.com/aditya-c7/scanbase/internal/cicd"
 	"github.com/aditya-c7/scanbase/internal/finding"
 	"github.com/aditya-c7/scanbase/internal/iac"
 	"github.com/aditya-c7/scanbase/internal/surface"
+	"github.com/aditya-c7/scanbase/internal/unicodeguard"
 	"github.com/aditya-c7/scanbase/internal/webcfg"
 )
 
@@ -32,10 +34,18 @@ func scanConfig(files []File, cfg Config, surf surface.Report) ([]Finding, []iac
 		lines[f.Path] = f.Lines
 	}
 	var out []Finding
+	repo := agentcfg.Repo{}
+	for _, f := range in {
+		repo[f.Rel] = f.Content
+	}
 	for _, f := range in {
 		if cicd.Match(f.Rel) {
 			out = append(out, cicd.Analyze(f)...)
 		}
+		if agentcfg.Match(f.Rel) {
+			out = append(out, agentcfg.Analyze(agentcfg.File{Rel: f.Rel, Content: f.Content, Lines: f.Lines}, repo)...)
+		}
+		out = append(out, unicodeguard.Analyze(f.Rel, f.Content)...)
 	}
 	infra := iac.Analyze(in)
 	out = append(out, infra.Findings...)

@@ -35,7 +35,7 @@ func Inventory(root string) (osv.Inventory, error) {
 
 // scanDependencies runs lockfile checks, the optional OSV audit with EPSS and
 // KEV enrichment, and reachability.
-func scanDependencies(opts ScanOptions, files []File, cfg Config, reachIn []reach.File, supplyIn []supply.File) ([]Finding, []string) {
+func scanDependencies(opts ScanOptions, files []File, cfg Config, reachIn []reach.File, supplyIn []supply.File) ([]Finding, []string, []Incomplete) {
 	var mans []osv.Manifest
 	for _, f := range files {
 		if !cfg.IgnoredPath(f.Rel) {
@@ -45,12 +45,16 @@ func scanDependencies(opts ScanOptions, files []File, cfg Config, reachIn []reac
 	inv := osv.ResolveInventory(mans)
 	var findings []Finding
 	var warnings []string
+	var incomplete []Incomplete
+	for _, e := range inv.ParseErrors {
+		incomplete = append(incomplete, Incomplete{Component: "lockfile", Reason: e})
+	}
 	for _, d := range inv.Drifts {
 		findings = append(findings, supply.DriftFindings(d))
 	}
 	findings = append(findings, supply.CheckInventory(inv, supplyIn)...)
 	if !opts.OSV {
-		return findings, nil
+		return findings, nil, incomplete
 	}
 	client := opts.OSVClient
 	if client == nil {
@@ -63,6 +67,9 @@ func scanDependencies(opts ScanOptions, files []File, cfg Config, reachIn []reac
 	vulns, err := client.Audit(ctx, inv.Packages)
 	if err != nil {
 		warnings = append(warnings, err.Error())
+		if client.CacheMiss || (!client.Offline && err != nil && len(vulns) == 0 && len(inv.Packages) > 0) {
+			incomplete = append(incomplete, Incomplete{Component: "osv", Reason: err.Error()})
+		}
 	}
 	intel := opts.Intel
 	if intel == nil {
@@ -74,7 +81,7 @@ func scanDependencies(opts ScanOptions, files []File, cfg Config, reachIn []reac
 	warnings = append(warnings, intel.Enrich(ictx, vulns)...)
 	reach.TagWithInventory(vulns, reach.Build(reachIn), inv.Packages)
 	reach.GroupRootCause(vulns)
-	return append(findings, vulns...), warnings
+	return append(findings, vulns...), warnings, incomplete
 }
 
 // scanHistory scans git history and marks secrets that are still in the tree.

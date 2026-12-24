@@ -58,11 +58,25 @@ type Report struct {
 	Projects cfgparse.Projects `json:"-"`
 }
 
-// Exposure returns the deployment signal for the project containing file.
-func (r Report) Exposure(file string) (Entry, bool) {
+// Service is the deployable unit a file belongs to: the nearest nested
+// manifest, otherwise the top-level directory, otherwise the repo root.
+func (r Report) Service(file string) string {
+	file = filepath.ToSlash(file)
 	p := r.Projects.Of(file)
+	if p != "." && p != "" {
+		return p
+	}
+	if i := strings.IndexByte(file, '/'); i >= 0 {
+		return file[:i]
+	}
+	return "."
+}
+
+// Exposure returns the deployment signal for the service containing file.
+func (r Report) Exposure(file string) (Entry, bool) {
+	s := r.Service(file)
 	for _, b := range r.Binds {
-		if r.Projects.Of(b.File) == p {
+		if r.Service(b.File) == s {
 			return b, true
 		}
 	}
@@ -157,10 +171,12 @@ func MapFiles(files []Input) Report {
 		srcs = append(srcs, newSrc(rel, raw))
 	}
 	mounted := authMounts(srcs)
-	middleware := map[string]bool{} // projects with a Next.js middleware that checks auth
+	middleware := map[string]nextMW{} // projects with a Next.js middleware that checks auth
 	for _, s := range srcs {
-		if b := path.Base(s.rel); (b == "middleware.ts" || b == "middleware.js") && reAuthBody.Match(s.text) {
-			middleware[rep.Projects.Of(s.rel)] = true
+		if b := path.Base(s.rel); b == "middleware.ts" || b == "middleware.js" {
+			if mw, ok := parseNextMiddleware(s); ok {
+				middleware[rep.Projects.Of(s.rel)] = mw
+			}
 		}
 	}
 	for _, s := range srcs {
@@ -419,7 +435,7 @@ func pyBlockEnd(s *src, start int) int {
 	return end
 }
 
-func (rep *Report) jsRoutes(s *src, mounted map[string]bool, middleware bool) {
+func (rep *Report) jsRoutes(s *src, mounted map[string]bool, middleware nextMW) {
 	g := guards(s)
 	for _, m := range reJSRoute.FindAllSubmatchIndex(s.text, -1) {
 		if s.code[m[0]] == ' ' { // inside a string
@@ -477,8 +493,15 @@ func (rep *Report) jsRoutes(s *src, mounted map[string]bool, middleware bool) {
 		e := Entry{Kind: kindFor(p), File: s.rel, Line: start, Detail: "Next.js " + method + " " + s.rel, Path: p, Auth: "unauthenticated", Spans: spans(s, start, end)}
 		if reAuthBody.MatchString(s.lineRange(start, end)) {
 			e.Auth = "authenticated"
-		} else if middleware {
-			e.Auth = "unknown"
+		} else if middleware.auth {
+			switch middleware.covers(nextRoutePath(s.rel)) {
+			case mwCovered:
+				e.Auth = "unknown"
+			case mwExcluded:
+				e.Auth = "unauthenticated"
+			default:
+				e.Auth = "unknown"
+			}
 		}
 		rep.add(e)
 	}

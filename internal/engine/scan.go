@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aditya-c7/scanbase/internal/authflow"
 	"github.com/aditya-c7/scanbase/internal/combo"
 	"github.com/aditya-c7/scanbase/internal/finding"
 	"github.com/aditya-c7/scanbase/internal/gitdiff"
 	"github.com/aditya-c7/scanbase/internal/golang"
+	"github.com/aditya-c7/scanbase/internal/jwtdecode"
 	"github.com/aditya-c7/scanbase/internal/osv"
 	"github.com/aditya-c7/scanbase/internal/polyglot"
 	"github.com/aditya-c7/scanbase/internal/reach"
@@ -70,6 +72,7 @@ type ScanResult struct {
 	// Sources holds lines of files that have findings, for code frames.
 	Sources    map[string][]string
 	RepoPrefix string // scan root relative to the repository top level
+	Incomplete []Incomplete
 }
 
 func (o ScanOptions) note(phase string, res *ScanResult) {
@@ -82,6 +85,13 @@ func (o ScanOptions) note(phase string, res *ScanResult) {
 
 // Scan walks root and runs all enabled engines.
 func Scan(opts ScanOptions) (ScanResult, error) {
+	if opts.Staged || opts.DiffRef != "" {
+		return scanDifferential(opts)
+	}
+	return scanOnce(opts)
+}
+
+func scanOnce(opts ScanOptions) (ScanResult, error) {
 	start := time.Now()
 	root := opts.Root
 	if root == "" {
@@ -103,30 +113,7 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		cfg = loaded
 	}
 
-	// A staged scan reads the index, not the working tree.
 	origRoot := abs
-	var changes *gitdiff.Changes
-	if opts.Staged || opts.DiffRef != "" {
-		diffRoot := abs
-		if !isDir(abs) {
-			diffRoot = filepath.Dir(abs)
-		}
-		changes, err = gitdiff.Collect(diffRoot, opts.DiffRef, opts.Staged)
-		if err != nil {
-			return ScanResult{}, err
-		}
-		if opts.Staged {
-			tmp, cleanup, err := gitdiff.MaterializeIndex(diffRoot)
-			if err != nil {
-				return ScanResult{}, err
-			}
-			defer cleanup()
-			if !isDir(abs) {
-				tmp = filepath.Join(tmp, filepath.Base(abs))
-			}
-			abs = tmp
-		}
-	}
 
 	skipDemo := opts.SkipDemo
 	if !ShouldScanDemo(abs) && !opts.SkipDemo {
@@ -142,6 +129,14 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		OnSkip: func(s SkippedFile) { result.Skipped = append(result.Skipped, s) }})
 	if err != nil {
 		return ScanResult{}, err
+	}
+	if len(files) == 0 {
+		addIncomplete(&result, "discover", "no supported files were scanned")
+	}
+	for _, s := range result.Skipped {
+		if skipAffectsCompleteness(s) {
+			addIncomplete(&result, "discover", s.Path+": "+s.Reason)
+		}
 	}
 	if opts.Live != nil {
 		opts.Live.Total.Store(int64(len(files)))
@@ -190,6 +185,8 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		if !golang.IsGoFile(f.Path) && !configOwned(f.Rel) {
 			out = append(out, polyglot.Analyze(f.Path, f.Content)...)
 		}
+		out = append(out, authflow.Analyze(f.Rel, f.Content)...)
+		out = append(out, jwtdecode.Analyze(f.Rel, f.Content)...)
 		perMatch[i] = secrets.ScanMatches(f.Path, f.Content)
 		for _, m := range perMatch[i] {
 			out = append(out, m.Finding)
@@ -232,9 +229,12 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	for _, s := range result.Skipped {
 		warnings = append(warnings, fmt.Sprintf("not scanned: %s (%s)", s.Path, s.Reason))
 	}
-	depFindings, depWarnings := scanDependencies(opts, files, cfg, reachIn, supplyIn)
+	depFindings, depWarnings, depIncomplete := scanDependencies(opts, files, cfg, reachIn, supplyIn)
 	findings = append(findings, depFindings...)
 	warnings = append(warnings, depWarnings...)
+	for _, inc := range depIncomplete {
+		addIncomplete(&result, inc.Component, inc.Reason)
+	}
 	opts.note("Lockfiles/OSV", &result)
 
 	findings = append(findings, supply.Analyze(supplyIn)...)
@@ -290,22 +290,12 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	findings = Dedup(findings)
 	AssignFingerprints(findings)
 
-	total := len(findings)
-	if changes != nil {
-		findings = gitdiff.Filter(findings, changes.Lines, abs)
-		warnings = append(warnings, changes.Warnings...)
-	}
-
 	if opts.Baseline != "" {
 		b, err := LoadBaseline(opts.Baseline)
 		if err != nil {
 			return ScanResult{}, fmt.Errorf("baseline: %w", err)
 		}
 		findings = FilterBaseline(findings, b)
-	}
-	if changes != nil {
-		result.Diff = &DiffSummary{Base: changes.Ref, MergeBase: changes.MergeBase, Staged: changes.Staged,
-			ChangedFiles: len(changes.Lines), New: len(findings), Existing: total - len(findings)}
 	}
 
 	findings = FilterSeverity(findings, opts.MinSeverity)

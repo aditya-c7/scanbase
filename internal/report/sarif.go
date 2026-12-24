@@ -332,7 +332,7 @@ func writeSARIF(w io.Writer, res engine.ScanResult) error {
 			Tool: sarifTool{Driver: sarifDriver{Name: "scanbase", Version: Version, SemanticVersion: Version,
 				InformationURI: "https://github.com/aditya-c7/scanbase", Rules: rules}},
 			AutomationDetails: map[string]string{"id": "scanbase/"},
-			Invocations:       []sarifInvocation{{ExecutionSuccessful: true}},
+			Invocations:       []sarifInvocation{{ExecutionSuccessful: !res.IsIncomplete()}},
 			ColumnKind:        "unicodeCodePoints",
 			Results:           results,
 		}},

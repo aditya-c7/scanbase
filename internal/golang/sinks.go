@@ -308,11 +308,18 @@ func (a *analyzer) maybePath(call *ast.CallExpr, pathArg ast.Expr, env *taintEnv
 		if cur, ok := env.vars[id]; ok && pathSanitized(cur) {
 			return
 		}
+		if cur, ok := env.vars[id]; ok && cur.weakPrefix {
+			tv.weakPrefix = true
+		}
+	}
+	rule, title, desc := "go.path", "Path traversal via tainted filesystem path", "Untrusted input reaches "+sink+" without filepath.Clean plus a prefix/containment check."
+	if tv.weakPrefix {
+		rule, title, desc = "go.path-prefix-bypass", "Path prefix check without a trailing separator", "strings.HasPrefix without a path separator lets a sibling directory with a longer name escape the base."
 	}
 	a.taintFinding(call, tv, finding.Finding{
-		RuleID:      "go.path",
-		Title:       "Path traversal via tainted filesystem path",
-		Description: "Untrusted input reaches " + sink + " without filepath.Clean plus a prefix/containment check.",
+		RuleID:      rule,
+		Title:       title,
+		Description: desc,
 		Severity:    finding.SeverityHigh,
 		Category:    finding.CatPath,
 		CWE:         "CWE-22",

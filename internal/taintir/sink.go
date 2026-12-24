@@ -3,6 +3,7 @@ package taintir
 import (
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/aditya-c7/scanbase/internal/finding"
 )
@@ -54,8 +55,16 @@ func (e *Engine) Report(s Sink, v Val, at *Node) {
 	default:
 		return
 	}
+	rule, title, desc := s.RuleID, s.Title, s.Description
+	if s.Class == SanPath {
+		if name := pathValueName(v); (name != "" && e.Marked("weak-path:"+name)) || v.WeakPath {
+			rule = langPrefix(e.Path) + ".path-prefix-bypass"
+			title = "Path prefix check without a trailing separator"
+			desc = "startsWith/HasPrefix without a path separator lets a sibling directory with a longer name escape the base."
+		}
+	}
 	f := finding.Finding{
-		RuleID: s.RuleID, Title: s.Title, Description: s.Description,
+		RuleID: rule, Title: title, Description: desc,
 		Severity: sev, Confidence: conf, Tier: tier, Category: s.Category, CWE: s.CWE,
 		Remediation: s.Remediation, File: e.Path, Line: at.Line, Column: at.Col,
 		Snippet: e.snippet(at.Line), Evidence: []string{why},
@@ -68,6 +77,22 @@ func (e *Engine) Report(s Sink, v Val, at *Node) {
 		f.Trace = append(append([]finding.TraceStep{}, v.Trace...), e.step(at, finding.TraceSink, s.Title))
 	}
 	e.emit(f, v.Trust)
+}
+
+func pathValueName(v Val) string {
+	if v.Type != "" && !strings.Contains(v.Type, ".") {
+		return v.Type
+	}
+	return ""
+}
+
+func langPrefix(p string) string {
+	switch {
+	case strings.HasSuffix(p, ".py"):
+		return "py"
+	default:
+		return "js"
+	}
 }
 
 // Config raises a provably bad literal configuration.

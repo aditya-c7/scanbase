@@ -2,9 +2,7 @@ package gitdiff
 
 import (
 	"bufio"
-	"bytes"
 	"fmt"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -170,13 +168,14 @@ func HistorySecrets(root string, maxCommits int) ([]finding.Finding, error) {
 // number in the newest commit that added the value and say whether the value is
 // still present at HEAD ("active") or only in history ("historical").
 func HistoryMatches(root string, maxCommits int) ([]secrets.Match, error) {
-	args := []string{"-C", root, "-c", "core.quotePath=false", "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--pretty=format:COMMIT %H"}
+	args := []string{"log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--pretty=format:COMMIT %H"}
 	if maxCommits > 0 {
 		args = append(args, "-n", strconv.Itoa(maxCommits))
 	}
-	cmd := exec.Command("git", args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	cmd, err := GitCmd(root, args...)
+	if err != nil {
+		return nil, err
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -256,7 +255,7 @@ func HistoryMatches(root string, maxCommits int) ([]secrets.Match, error) {
 	}
 	flush()
 	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("git log: %v: %s", err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git log: %v", err)
 	}
 	markHead(root, out)
 	return out, nil
@@ -274,7 +273,11 @@ func markHead(root string, ms []secrets.Match) {
 		if needle == "" || present[needle] {
 			continue
 		}
-		cmd := exec.Command("git", "-C", root, "grep", "-q", "-F", "-f", "-", "HEAD", "--")
+		cmd, err := GitCmd(root, "grep", "-q", "-F", "-f", "-", "HEAD", "--")
+		if err != nil {
+			present[needle] = false
+			continue
+		}
 		cmd.Stdin = strings.NewReader(needle + "\n")
 		present[needle] = cmd.Run() == nil
 	}

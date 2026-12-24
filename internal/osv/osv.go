@@ -68,6 +68,8 @@ type Client struct {
 	// CacheDir, when set, stores advisories and query results for reuse and offline runs.
 	CacheDir string
 	Offline  bool
+	// CacheMiss is set when a query failed and no cached result was available.
+	CacheMiss bool
 }
 
 // NewClient returns a client with a hard timeout.
@@ -181,6 +183,7 @@ func (c *Client) Audit(ctx context.Context, pkgs []Package) ([]finding.Finding, 
 	if len(queries) == 0 {
 		return nil, nil
 	}
+	c.CacheMiss = false
 	results, qerr := c.queryAll(ctx, queries)
 
 	want := map[string]vulnRecord{}
@@ -253,7 +256,6 @@ func (c *Client) queryAll(ctx context.Context, queries []query) (map[string][]vu
 	}
 	failed := map[string]bool{}
 	if c.Offline {
-		firstErr = fmt.Errorf("osv: offline mode, using cached results only")
 		for _, p := range todo {
 			failed[p.key] = true
 		}
@@ -294,16 +296,30 @@ func (c *Client) queryAll(ctx context.Context, queries []query) (map[string][]vu
 	if len(todo) > 0 && firstErr == nil {
 		firstErr = fmt.Errorf("osv: results truncated after %d pages", maxPages)
 	}
+	miss := 0
 	for _, q := range queries {
 		k := qkey(q)
 		if failed[k] {
 			var cached []vulnRecord
 			if readJSON(c.cachePath("q", k), &cached) {
 				results[k] = cached
+			} else {
+				miss++
+				c.CacheMiss = true
 			}
 			continue
 		}
 		writeJSON(c.cachePath("q", k), results[k])
+	}
+	if miss > 0 && firstErr == nil {
+		if c.Offline {
+			firstErr = fmt.Errorf("osv: offline mode, %d queries missing from cache", miss)
+		} else {
+			firstErr = fmt.Errorf("osv: %d queries failed with no cache", miss)
+		}
+	}
+	if c.Offline && firstErr == nil {
+		firstErr = fmt.Errorf("osv: offline mode, using cached results only")
 	}
 	return results, firstErr
 }
