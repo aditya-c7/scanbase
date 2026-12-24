@@ -4,7 +4,7 @@ import (
 	"go/ast"
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func (a *analyzer) checkExprSinks(e ast.Expr, env *taintEnv, fn *ast.FuncDecl) {

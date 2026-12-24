@@ -1,6 +1,6 @@
 package golang
 
-// Options configures extra sources/sinks from .faultline.yaml.
+// Options configures extra sources/sinks from .scanbase.yaml.
 type Options struct {
 	ExtraSources []string
 	ExtraSinks   []string

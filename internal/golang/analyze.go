@@ -3,7 +3,7 @@ package golang
 import (
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func filterIgnored(fs []finding.Finding, lines []string) []finding.Finding {

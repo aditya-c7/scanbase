@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func findingsFor(t *testing.T, src string) []finding.Finding {

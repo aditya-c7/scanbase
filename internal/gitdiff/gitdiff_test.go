@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func TestParseUnified(t *testing.T) {

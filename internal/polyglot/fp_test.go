@@ -3,7 +3,7 @@ package polyglot
 import (
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func TestChildProcessRequiresBinding(t *testing.T) {

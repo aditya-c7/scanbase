@@ -131,7 +131,7 @@ func TestIgnoreComment(t *testing.T) {
 	src := `package p
 import "net/http"
 func f() {
-  http.ListenAndServe(":80", nil) // faultline:ignore
+  http.ListenAndServe(":80", nil) // scanbase:ignore
 }`
 	fs := findingsFor(t, src)
 	found := false

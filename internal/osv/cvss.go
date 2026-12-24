@@ -5,10 +5,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
-// SeverityFromCVSS maps a base score onto faultline severity.
+// SeverityFromCVSS maps a base score onto scanbase severity.
 func SeverityFromCVSS(score float64) finding.Severity {
 	switch {
 	case score >= 9.0:
