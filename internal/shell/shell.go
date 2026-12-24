@@ -1,34 +1,40 @@
+// Package shell is the inline, slash-command terminal interface.
 package shell
 
 import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
+	"github.com/aditya-c7/scanbase/internal/codeframe"
 	"github.com/aditya-c7/scanbase/internal/engine"
 	"github.com/aditya-c7/scanbase/internal/finding"
 	"github.com/aditya-c7/scanbase/internal/report"
 )
 
 type scanDone struct {
+	seq int
 	res engine.ScanResult
 	err error
 }
 
-// Model is the interactive Claude Code-style shell.
+type tick struct{ seq int }
+
+// Model is the interactive shell. Finished output goes to the terminal
+// scrollback; only the list, menu, progress and prompt are redrawn.
 type Model struct {
 	root       string
 	res        engine.ScanResult
 	input      textinput.Model
 	status     string
-	phases     []string
+	last       string // most recent block printed to scrollback
 	cursor     int
-	expanded   bool
-	detail     bool
 	showReview bool
 	showSupp   bool
 	filter     string
@@ -36,122 +42,220 @@ type Model struct {
 	menuIdx    int
 	width      int
 	height     int
-	confirmFix string
 	quitting   bool
 	noColor    bool
+
+	diffRef  string
+	staged   bool
+	baseline string // "" follows config, "off" disables
+	scanning bool
+	seq      int
+	live     *engine.Progress
+	started  time.Time
+}
+
+func newModel(root string) Model {
+	ti := textinput.New()
+	ti.Placeholder = "/help"
+	ti.Prompt = "> "
+	ti.Focus()
+	ti.CharLimit = 240
+	ti.Width = 72
+	return Model{root: root, input: ti, status: "starting", noColor: os.Getenv("NO_COLOR") != "", width: 100, height: 30}
 }
 
 // Run launches the shell for root.
 func Run(root string) error {
-	ti := textinput.New()
-	ti.Placeholder = "/help"
-	ti.Focus()
-	ti.CharLimit = 240
-	ti.Width = 72
-	m := Model{root: root, input: ti, status: "scanning…", noColor: os.Getenv("NO_COLOR") != ""}
-	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err := p.Run()
+	m := newModel(root)
+	m.beginScan()
+	_, err := tea.NewProgram(m).Run()
 	return err
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.scanCmd(m.root))
+	return tea.Batch(textinput.Blink, m.scanCmd(), m.tickCmd())
 }
 
-func (m Model) scanCmd(root string) tea.Cmd {
-	return func() tea.Msg {
-		res, err := engine.Scan(engine.ScanOptions{Root: root, GitHistoryDepth: -1})
-		return scanDone{res: res, err: err}
+// beginScan resets live progress for a new scan.
+func (m *Model) beginScan() {
+	m.seq++
+	m.scanning = true
+	m.live = &engine.Progress{}
+	m.started = time.Now()
+	m.status = "scanning " + m.root
+}
+
+func (m *Model) rescan() tea.Cmd {
+	m.beginScan()
+	return tea.Batch(m.scanCmd(), m.tickCmd())
+}
+
+func (m Model) scanOptions() (engine.ScanOptions, error) {
+	cfg, err := engine.LoadConfig(m.root)
+	if err != nil {
+		return engine.ScanOptions{}, err
 	}
+	o := engine.ScanOptions{Root: m.root, GitHistoryDepth: -1, DiffRef: m.diffRef, Staged: m.staged, Live: m.live, ShowSuppressed: true}
+	cfg.Apply(&o)
+	switch m.baseline {
+	case "":
+	case "off":
+		o.Baseline = ""
+	default:
+		o.Baseline = m.baseline
+	}
+	return o, nil
+}
+
+func (m Model) scanCmd() tea.Cmd {
+	seq := m.seq
+	opts, err := m.scanOptions()
+	return func() tea.Msg {
+		if err != nil {
+			return scanDone{seq: seq, err: err}
+		}
+		res, err := engine.Scan(opts)
+		return scanDone{seq: seq, res: res, err: err}
+	}
+}
+
+func (m Model) tickCmd() tea.Cmd {
+	seq := m.seq
+	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return tick{seq} })
+}
+
+// print sends a finished block to scrollback.
+func (m *Model) print(s string) tea.Cmd {
+	m.last = strings.TrimRight(s, "\n")
+	return tea.Println(m.last)
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.input.Width = max(20, msg.Width-4)
+		return m, nil
+	case tick:
+		if m.scanning && msg.seq == m.seq {
+			return m, m.tickCmd()
+		}
+		return m, nil
 	case scanDone:
-		if msg.err != nil {
-			m.status = msg.err.Error()
+		if msg.seq != m.seq {
 			return m, nil
 		}
+		m.scanning = false
+		if msg.err != nil {
+			m.status = "scan failed: " + msg.err.Error()
+			return m, m.print(m.status)
+		}
 		m.res = msg.res
-		m.phases = msg.res.Phases
-		m.status = summary(msg.res)
 		m.cursor = 0
+		m.status = summary(msg.res)
+		var b strings.Builder
+		for _, p := range msg.res.Phases {
+			b.WriteString("  ok  " + p + "\n")
+		}
+		b.WriteString(m.status)
+		if d := report.DiffLine(msg.res); d != "" {
+			b.WriteString("\n" + d)
+		}
+		for _, w := range msg.res.Warnings {
+			b.WriteString("\nwarning: " + codeframe.Clean(w))
+		}
+		return m, m.print(b.String())
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
 			m.quitting = true
 			return m, tea.Quit
 		case "esc":
-			m.detail = false
-			m.confirmFix = ""
-			m.menu = nil
+			if len(m.menu) > 0 {
+				m.menu = nil
+			} else {
+				m.input.SetValue("")
+			}
+			return m, nil
 		case "tab":
 			if len(m.menu) > 0 {
 				m.input.SetValue(m.menu[m.menuIdx] + " ")
 				m.input.CursorEnd()
 				m.menu = nil
 			}
-		case "j", "down":
-			if m.input.Value() == "" || !strings.HasPrefix(m.input.Value(), "/") {
-				m.move(1)
+			return m, nil
+		case "up", "down":
+			delta := 1
+			if msg.String() == "up" {
+				delta = -1
 			}
-		case "k", "up":
-			if m.input.Value() == "" {
-				m.move(-1)
+			if n := len(m.menu); n > 0 {
+				m.menuIdx = (m.menuIdx + delta + n) % n
+			} else {
+				m.move(delta)
 			}
-		case "o":
-			m.expanded = !m.expanded
+			return m, nil
 		case "enter":
-			if m.confirmFix != "" {
-				m.status = "fix not applied automatically; review the diff and edit the file"
-				m.confirmFix = ""
+			line := strings.TrimSpace(m.input.Value())
+			if len(m.menu) > 0 && !exact(line) {
+				line = m.menu[m.menuIdx]
+			}
+			m.input.SetValue("")
+			m.menu = nil
+			if line == "" {
+				if f, ok := m.at(m.cursor); ok {
+					return m, m.print(m.frame(f))
+				}
 				return m, nil
 			}
-			if strings.HasPrefix(strings.TrimSpace(m.input.Value()), "/") {
-				return m.run(m.input.Value())
+			if !strings.HasPrefix(line, "/") {
+				m.status = "commands start with / (try /help)"
+				return m, nil
 			}
-			m.detail = true
+			return m.run(line)
 		}
 	}
+	before := m.input.Value()
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
-	if strings.HasPrefix(m.input.Value(), "/") {
-		m.menu = Complete(strings.Fields(m.input.Value() + " ")[0])
-		if len(m.menu) == 1 && m.menu[0] == strings.Fields(m.input.Value())[0] {
-			// keep menu for tab
+	if v := m.input.Value(); v != before {
+		m.menu, m.menuIdx = nil, 0
+		if strings.HasPrefix(v, "/") && !strings.Contains(v, " ") {
+			m.menu = Complete(v)
 		}
-	} else {
-		m.menu = nil
 	}
 	return m, cmd
 }
 
+func exact(line string) bool {
+	c, ok := Parse(line)
+	if !ok {
+		return false
+	}
+	for _, name := range Commands {
+		if name == c.Name {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) move(delta int) {
-	vis := m.visible()
-	if len(vis) == 0 {
-		return
-	}
-	m.cursor += delta
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-	if m.cursor >= len(vis) {
-		m.cursor = len(vis) - 1
-	}
+	n := len(m.visible())
+	m.cursor = max(0, min(m.cursor+delta, n-1))
 }
 
 func (m Model) visible() []engine.Finding {
 	var out []engine.Finding
+	q := strings.ToLower(m.filter)
 	for _, f := range m.res.Findings {
 		if f.Tier == finding.TierSuppressed && !m.showSupp {
 			continue
 		}
-		if f.Tier == finding.TierReview && !m.expanded && !m.showReview {
+		if f.Tier == finding.TierReview && !m.showReview {
 			continue
 		}
-		if m.filter != "" && !strings.Contains(strings.ToLower(f.RuleID+" "+string(f.Severity)+" "+string(f.Tier)+" "+f.File+" "+string(f.Reachability)), strings.ToLower(m.filter)) {
+		if q != "" && !strings.Contains(strings.ToLower(f.RuleID+" "+string(f.Severity)+" "+string(f.Tier)+" "+f.File+" "+string(f.Reachability)), q) {
 			continue
 		}
 		out = append(out, f)
@@ -159,120 +263,33 @@ func (m Model) visible() []engine.Finding {
 	return out
 }
 
-func (m Model) run(line string) (tea.Model, tea.Cmd) {
-	cmd, ok := Parse(line)
-	m.input.SetValue("")
-	m.menu = nil
-	if !ok {
-		return m, nil
+func (m Model) at(i int) (engine.Finding, bool) {
+	vis := m.visible()
+	if i < 0 || i >= len(vis) {
+		return engine.Finding{}, false
 	}
-	switch cmd.Name {
-	case "/quit":
-		m.quitting = true
-		return m, tea.Quit
-	case "/help":
-		m.status = strings.Join(Commands, "  ")
-	case "/scan":
-		root := m.root
-		if len(cmd.Args) > 0 {
-			root = cmd.Args[0]
-			m.root = root
-		}
-		m.status = "scanning " + root
-		return m, m.scanCmd(root)
-	case "/rescan":
-		m.status = "rescanning"
-		return m, m.scanCmd(m.root)
-	case "/filter":
-		m.filter = strings.Join(cmd.Args, " ")
-		m.status = "filter " + m.filter
-	case "/show":
-		if len(cmd.Args) > 0 && cmd.Args[0] == "suppressed" {
-			m.showSupp = true
-		}
-		if len(cmd.Args) > 0 && cmd.Args[0] == "review" {
-			m.showReview = true
-			m.expanded = true
-		}
-		m.status = "showing " + strings.Join(cmd.Args, " ")
-	case "/surface":
-		m.status = fmt.Sprintf("surface entries=%d unauth=%d binds=%d", len(m.res.Surface.Entries), len(m.res.Surface.Unauth), len(m.res.Surface.Binds))
-	case "/supply":
-		m.filter = "supply"
-		m.status = "supply-chain findings"
-	case "/deps":
-		m.filter = "osv."
-		m.status = "dependency findings"
-	case "/combos":
-		m.filter = "combo."
-		m.status = "toxic combinations"
-	case "/secrets":
-		m.filter = "secret."
-		m.status = "secret findings"
-	case "/explain":
-		m.status = m.explain(cmd.Args)
-		m.detail = true
-	case "/fix":
-		m.status = m.explain(cmd.Args) + "\nconfirm apply? press enter to acknowledge; scanbase will not rewrite files without a unique patch"
-		m.confirmFix = "pending"
-	case "/suppress":
-		m.status = "add `scanbase-ignore RULE -- reason` on the finding line; rescan to record the suppression"
-	case "/report":
-		format := "md"
-		if len(cmd.Args) > 0 {
-			format = cmd.Args[0]
-		}
-		path := "scanbase-report." + format
-		if len(cmd.Args) > 1 {
-			path = cmd.Args[1]
-		}
-		f, err := os.Create(path)
-		if err != nil {
-			m.status = err.Error()
-			return m, nil
-		}
-		err = report.Write(f, format, m.res, false)
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			m.status = err.Error()
-		} else {
-			m.status = "wrote " + path
-		}
-	case "/diff", "/baseline":
-		m.status = cmd.Name + " is available on `scanbase scan` via --diff and --baseline"
-	default:
-		m.status = "unknown command " + cmd.Name
-	}
-	return m, nil
+	return vis[i], true
 }
 
-func (m Model) explain(args []string) string {
-	if len(args) == 0 {
-		return "usage: /explain <id>"
+func (m Model) frame(f engine.Finding) string {
+	src := codeframe.NewFiles(m.res.Root, m.res.Sources, m.res.Findings)
+	return codeframe.Render(f, src, codeframe.Options{Color: !m.noColor, Width: m.width})
+}
+
+func (m Model) row(i int, f engine.Finding) string {
+	line := fmt.Sprintf("%3d  %-8s %-22s %s:%d  %s", i+1, f.Severity, f.RuleID, f.File, f.Line, f.Title)
+	return runewidth.Truncate(codeframe.Clean(codeframe.Redact(line)), max(20, m.width-3), "...")
+}
+
+func (m Model) rows(fs []engine.Finding) string {
+	if len(fs) == 0 {
+		return "no findings"
 	}
-	id := args[0]
-	for _, f := range m.res.Findings {
-		if f.Fingerprint == id || f.RuleID == id || strings.HasPrefix(f.Fingerprint, id) {
-			var b strings.Builder
-			fmt.Fprintf(&b, "%s %s\n%s\nconfidence=%s tier=%s reach=%s priority=%d\n%s %s %s\n",
-				f.RuleID, f.Title, f.Description, f.Confidence, f.Tier, f.Reachability, f.Priority,
-				f.Standards.OWASP2025, f.Standards.CWE, f.Standards.ASVS)
-			for _, ev := range f.Evidence {
-				fmt.Fprintf(&b, "- %s\n", ev)
-			}
-			for _, st := range f.Trace {
-				fmt.Fprintf(&b, "%s %s:%d %s\n", st.Kind, st.File, st.Line, st.Message)
-			}
-			fmt.Fprintf(&b, "scenario: an attacker reaches %s and exercises %s\n", f.File, f.RuleID)
-			if f.FixDiff != "" {
-				fmt.Fprintf(&b, "fix:\n%s\n", f.FixDiff)
-			}
-			return b.String()
-		}
+	var b strings.Builder
+	for i, f := range fs {
+		b.WriteString(m.row(i, f) + "\n")
 	}
-	return "no finding " + id
+	return b.String()
 }
 
 func (m Model) View() string {
@@ -280,73 +297,43 @@ func (m Model) View() string {
 		return ""
 	}
 	var b strings.Builder
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81")).Render("scanbase 2.0.0")
-	if m.noColor {
-		title = "scanbase 2.0.0"
+	title := "scanbase " + report.Version
+	if !m.noColor {
+		title = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81")).Render(title)
 	}
-	b.WriteString(title + "\n")
-	for _, p := range m.phases {
-		b.WriteString("✓ " + p + "\n")
-	}
-	b.WriteString(m.status + "\n\n")
-	vis := m.visible()
-	reviewN := 0
-	for _, f := range m.res.Findings {
-		if f.Tier == finding.TierReview {
-			reviewN++
-		}
-	}
-	if reviewN > 0 && !m.expanded {
-		b.WriteString(fmt.Sprintf("▸ review (%d)  press o to expand\n", reviewN))
-	}
-	limit := 12
-	if m.height > 20 {
-		limit = m.height - 12
-	}
-	start := 0
-	if m.cursor >= limit {
-		start = m.cursor - limit + 1
-	}
-	for i := start; i < len(vis) && i < start+limit; i++ {
-		f := vis[i]
-		mark := "  "
-		if i == m.cursor {
-			mark = "> "
-		}
-		b.WriteString(fmt.Sprintf("%s%-8s %-22s %s:%d  %s\n", mark, f.Severity, f.RuleID, f.File, f.Line, f.Title))
-	}
-	if m.detail && m.cursor < len(vis) {
-		f := vis[m.cursor]
-		b.WriteString("\n" + f.Snippet + "\n")
-		for _, ev := range f.Evidence {
-			b.WriteString("  • " + ev + "\n")
-		}
-	}
-	if len(m.menu) > 0 {
-		b.WriteString("\n")
-		for i, c := range m.menu {
-			if i > 8 {
-				break
+	b.WriteString(title + "  " + runewidth.Truncate(codeframe.Clean(m.status), max(20, m.width-18), "...") + "\n")
+	if m.scanning && m.live != nil {
+		secs := time.Since(m.started).Seconds()
+		done := m.live.Files.Load()
+		fmt.Fprintf(&b, "  %s  %d/%d files  %.0f files/s  findings %d\n", m.live.Engine(), done, m.live.Total.Load(), float64(done)/max(secs, 0.001), m.live.Findings.Load())
+	} else if len(m.menu) == 0 {
+		vis := m.visible()
+		limit := max(3, min(10, m.height-8))
+		start := max(0, m.cursor-limit+1)
+		for i := start; i < len(vis) && i < start+limit; i++ {
+			mark := "  "
+			if i == m.cursor {
+				mark = "> "
 			}
-			b.WriteString("  " + c + "\n")
+			b.WriteString(mark + m.row(i, vis[i]) + "\n")
+		}
+		if hidden := len(m.res.Findings) - len(vis); hidden > 0 {
+			fmt.Fprintf(&b, "  %d hidden (/show all, /filter)\n", hidden)
 		}
 	}
-	b.WriteString("\n" + m.input.View() + "\n")
+	b.WriteString(m.input.View() + "\n")
+	if n := len(m.menu); n > 0 {
+		limit := max(3, min(8, m.height-6))
+		start := max(0, min(m.menuIdx-limit+1, n-limit))
+		for i := start; i < n && i < start+limit; i++ {
+			mark := "  "
+			if i == m.menuIdx {
+				mark = "> "
+			}
+			b.WriteString(runewidth.Truncate(fmt.Sprintf("%s%-10s %s", mark, m.menu[i], descriptions[m.menu[i]]), max(20, m.width-1), "...") + "\n")
+		}
+	}
 	return b.String()
 }
 
-func summary(res engine.ScanResult) string {
-	a := report.BuildAudit(res)
-	confirmed, likely, review := 0, 0, 0
-	for _, f := range res.Findings {
-		switch f.Tier {
-		case finding.TierConfirmed:
-			confirmed++
-		case finding.TierLikely:
-			likely++
-		case finding.TierReview:
-			review++
-		}
-	}
-	return fmt.Sprintf("Grade %s  confirmed=%d likely=%d review=%d  files=%d", a.Grade, confirmed, likely, review, res.Files)
-}
+func summary(res engine.ScanResult) string { return report.Summary(res) }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -87,6 +88,10 @@ const (
 	CatSupply      Category = "supply-chain"
 	CatToxic       Category = "toxic-combination"
 	CatSurface     Category = "attack-surface"
+	CatCICD        Category = "ci-cd"
+	CatIaC         Category = "iac"
+	CatCompose     Category = "compose"
+	CatWebConfig   Category = "web-config"
 )
 
 // TraceKind labels a taint-trace step.
@@ -169,6 +174,26 @@ type Finding struct {
 	FirstSeen        string       `json:"first_seen,omitempty"`
 	LastSeen         string       `json:"last_seen,omitempty"`
 	Dev              bool         `json:"dev,omitempty"`
+
+	// Flow is the dataflow or configuration proof behind a code finding.
+	Flow *FlowEvidence `json:"flow,omitempty"`
+
+	// Dependency risk context (osv findings).
+	CVSS        float64  `json:"cvss,omitempty"`
+	CVEs        []string `json:"cves,omitempty"`
+	EPSS        *float64 `json:"epss,omitempty"`
+	KEV         bool     `json:"kev,omitempty"`
+	Ransomware  bool     `json:"ransomware,omitempty"`
+	Malicious   bool     `json:"malicious,omitempty"`
+	Direct      bool     `json:"direct,omitempty"`
+	Scope       string   `json:"scope,omitempty"`
+	DepPath     []string `json:"dep_path,omitempty"`
+	VulnImports []string `json:"vuln_imports,omitempty"`
+
+	// Secret context. SecretStatus is "active" or "historical"; Verification is
+	// "live", "invalid", "unknown" or "unsupported" (only with --verify-secrets).
+	SecretStatus string `json:"secret_status,omitempty"`
+	Verification string `json:"verification,omitempty"`
 }
 
 // Key uniquely identifies a finding for sorting and dedup.
@@ -184,7 +209,13 @@ func StableFingerprint(f Finding) string {
 }
 
 // CountsTowardGrade reports whether a finding affects the A–F grade.
+// Advisories in development-only dependencies are listed but do not lower the
+// grade unless they are known to be exploited or the package is malicious.
 func (f Finding) CountsTowardGrade() bool {
+	devDep := f.Category == CatDependency && (f.Reachability == ReachDevOnly || f.Reachability == ReachTestOnly)
+	if devDep && !f.KEV && !f.Malicious {
+		return false
+	}
 	return f.Tier == TierConfirmed || f.Tier == TierLikely || f.Tier == ""
 }
 
@@ -215,11 +246,37 @@ func FailFindings(fs []Finding, includeUnreachable bool) []Finding {
 	return out
 }
 
-// AssignFingerprints fills empty Fingerprint fields.
+// AssignFingerprints fills empty Fingerprint fields and keeps them unique.
+// Identical findings in one file are told apart by their order of appearance,
+// so a new copy of an accepted issue is not hidden by a baseline.
 func AssignFingerprints(fs []Finding) {
+	groups := map[string][]int{}
 	for i := range fs {
 		if fs[i].Fingerprint == "" {
 			fs[i].Fingerprint = StableFingerprint(fs[i])
+		}
+		groups[fs[i].Fingerprint] = append(groups[fs[i].Fingerprint], i)
+	}
+	for fp, idx := range groups {
+		if len(idx) < 2 {
+			continue
+		}
+		sort.SliceStable(idx, func(i, j int) bool {
+			a, b := fs[idx[i]], fs[idx[j]]
+			if a.File != b.File {
+				return a.File < b.File
+			}
+			if a.Line != b.Line {
+				return a.Line < b.Line
+			}
+			if a.Column != b.Column {
+				return a.Column < b.Column
+			}
+			return a.Title < b.Title
+		})
+		for n, i := range idx[1:] {
+			sum := sha256.Sum256([]byte(fp + "#" + strconv.Itoa(n+2)))
+			fs[i].Fingerprint = hex.EncodeToString(sum[:12])
 		}
 	}
 }

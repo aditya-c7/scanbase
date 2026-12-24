@@ -89,7 +89,7 @@ func BuildAudit(res engine.ScanResult) Audit {
 		OWASP:    groupOWASP(findings),
 		Roadmap:  buildRoadmap(graded),
 		Findings: findings,
-		Formula:  "risk = min(100, 25×critical + 12×high + 5×medium + 2×low); residual = 100 − risk; A≥90, B≥75, C≥60, D≥40, else F. Any critical finding caps the grade at C; three or more criticals force F; any high finding caps the grade at B.",
+		Formula:  "risk = min(100, 25×critical + 12×high + 5×medium + 2×low); residual = 100 − risk; A≥90, B≥75, C≥60, D≥40, else F. Advisories in development-only dependencies are not graded unless actively exploited or malicious. Any critical finding caps the grade at C; three or more criticals force F; any high finding caps the grade at B.",
 	}
 }
 

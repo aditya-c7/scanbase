@@ -1,107 +1,244 @@
+// Package secrets finds hard-coded credentials with provider rules, token
+// checksums and a filtered entropy check.
 package secrets
 
 import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/lex"
 )
 
-type rule struct {
-	id, title, cwe string
-	re             *regexp.Regexp
-	sev            finding.Severity
-	minEntropy     float64
-	keywords       []string
+// Match pairs a finding with the raw value. The value must never be printed or
+// stored on the finding; it exists for history comparison and verification.
+type Match struct {
+	Finding finding.Finding
+	Value   string
 }
 
-var rules = []rule{
-	{"secret.aws-akia", "AWS access key ID", "CWE-798", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), finding.SeverityCritical, 3.0, []string{"AKIA"}},
-	{"secret.github-pat", "GitHub personal access token", "CWE-798", regexp.MustCompile(`\bghp_[A-Za-z0-9]{36}\b`), finding.SeverityCritical, 3.0, []string{"ghp_"}},
-	{"secret.github-fine", "GitHub fine-grained PAT", "CWE-798", regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,}\b`), finding.SeverityCritical, 3.0, []string{"github_pat_"}},
-	{"secret.stripe", "Stripe live secret key", "CWE-798", regexp.MustCompile(`\bsk_live_[A-Za-z0-9]{24,}\b`), finding.SeverityCritical, 3.0, []string{"sk_live_"}},
-	{"secret.openai", "OpenAI-style API key", "CWE-798", regexp.MustCompile(`\bsk-[A-Za-z0-9]{32,}\b`), finding.SeverityHigh, 3.2, []string{"sk-"}},
-	{"secret.anthropic", "Anthropic API key", "CWE-798", regexp.MustCompile(`\bsk-ant-[A-Za-z0-9\-_]{20,}\b`), finding.SeverityCritical, 3.0, []string{"sk-ant-"}},
-	{"secret.xai", "xAI API key", "CWE-798", regexp.MustCompile(`\bxai-[A-Za-z0-9]{20,}\b`), finding.SeverityCritical, 3.0, []string{"xai-"}},
-	{"secret.pem", "PEM private key block", "CWE-321", regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`), finding.SeverityCritical, 0, []string{"BEGIN", "PRIVATE KEY"}},
-	{"secret.db-url", "database URL with embedded password", "CWE-798", regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb(?:\+srv)?|redis|amqp)://[^:\s]+:[^@\s]{3,}@`), finding.SeverityHigh, 0, []string{"://"}},
+var (
+	// identifier (optionally quoted), separator, quoted value
+	assignRe = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]*)["']?\s*(?::=|[:=])\s*(?:"([^"]{8,})"|'([^']{8,})'|\x60([^\x60]{8,})\x60)`)
+	// KEY=value in env style files
+	envRe     = regexp.MustCompile(`^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.\-]*)\s*[=:]\s*([^\s"'#]{12,})\s*(?:#.*)?$`)
+	rePEMHead = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	rePEMBody = regexp.MustCompile(`[A-Za-z0-9+/]{32,}`)
+)
+
+var assignHints = []string{"secret", "token", "passw", "pwd", "auth", "credential", "key"}
+
+func isEnvLike(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	switch filepath.Ext(base) {
+	case ".env", ".properties", ".ini", ".cfg", ".conf", ".yaml", ".yml", ".toml":
+		return true
+	}
+	return strings.HasPrefix(base, ".env")
 }
 
-var assignRe = regexp.MustCompile(`(?i)(api[_-]?key|secret|token|password|passwd|auth|credential|private[_-]?key)\s*[:=]\s*['"]([^'"]{12,})['"]`)
-
-var prefilter = []string{
-	"akia", "ghp_", "github_pat_", "sk_live_", "sk-", "sk-ant-", "xai-",
-	"private key", "begin ", "password", "passwd", "secret", "token", "api_key", "apikey",
-	"credential", "postgres://", "mysql://", "mongodb", "redis://", "amqp://",
-}
-
-// ScanFile looks for credentials using a staged pipeline.
+// ScanFile looks for credentials in one file.
 func ScanFile(path string, src []byte) []finding.Finding {
+	ms := ScanMatches(path, src)
+	var fs []finding.Finding
+	for _, m := range ms {
+		fs = append(fs, m.Finding)
+	}
+	return fs
+}
+
+// ScanText scans arbitrary text.
+func ScanText(path string, text string) []finding.Finding {
+	return ScanFile(path, []byte(text))
+}
+
+// ScanMatches is ScanFile that also returns the matched values.
+func ScanMatches(path string, src []byte) []Match {
 	if skipPath(path) {
 		return nil
 	}
 	lines := finding.Lines(src)
-	var fs []finding.Finding
+	whole := strings.ToLower(string(src))
+	var out []Match
+	var lineStarts []int
+	var mask []byte
+	joined := ""
+	// note records whether the value sits in a comment, without dropping it.
+	note := func(n int, value string) string {
+		var lang lex.Lang
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs":
+			lang = lex.LangJS
+		case ".py":
+			lang = lex.LangPython
+		case ".go":
+			lang = lex.LangGo
+		default:
+			return ""
+		}
+		if mask == nil {
+			joined = strings.Join(lines, "\n")
+			mask = lex.CodeMask(lang, []byte(joined))
+			off := 0
+			for _, l := range lines {
+				lineStarts = append(lineStarts, off)
+				off += len(l) + 1
+			}
+		}
+		i := strings.Index(lines[n-1], value)
+		if i < 0 {
+			return ""
+		}
+		tokens := lex.Lex(lang, []byte(joined))
+		switch lex.KindAt(tokens, lineStarts[n-1]+i) {
+		case lex.LineComment, lex.BlockComment:
+			return "value is inside a comment"
+		}
+		return ""
+	}
+	add := func(n int, rid, title, cwe string, v verdict, value string, evidence ...string) {
+		line := lines[n-1]
+		f := finding.Finding{
+			RuleID:      rid,
+			Title:       title,
+			Description: "A credential-shaped value was found in source. Rotate it if it is real and purge it from git history.",
+			Severity:    v.severity,
+			Confidence:  v.confidence,
+			Category:    finding.CatSecret,
+			CWE:         cwe,
+			File:        path,
+			Line:        n,
+			Snippet:     redact(strings.TrimSpace(line), value),
+			Remediation: "Revoke the credential, remove it from the repo, and load secrets from a vault or environment at runtime.",
+			Evidence:    evidence,
+		}
+		if v.review {
+			f.Tier, f.Confidence = finding.TierReview, finding.ConfidenceLow
+		}
+		if v.note != "" {
+			f.Evidence = append(f.Evidence, v.note)
+		}
+		downgradeSecret(&f, path, line, value)
+		if c := note(n, value); c != "" {
+			f.Evidence = append(f.Evidence, c)
+		}
+		applyIgnore(&f, lines, n)
+		out = append(out, Match{f, value})
+	}
+
 	for i, line := range lines {
 		n := i + 1
-		if !prefilterHit(line) {
+		low := strings.ToLower(line)
+		var taken []string
+		for _, r := range rules {
+			if !containsAny(low, r.keywords) || (r.context != "" && !strings.Contains(whole, r.context)) {
+				continue
+			}
+			for _, m := range r.re.FindAllStringSubmatch(line, 8) {
+				full, value := m[0], m[len(m)-1]
+				if r.id == "secret.db-url" {
+					value = m[0]
+				}
+				if overlaps(taken, value) || (r.minEntropy > 0 && Shannon(value) < r.minEntropy) {
+					continue
+				}
+				v := verdict{severity: r.sev, confidence: finding.ConfidenceHigh}
+				if r.check != nil && !r.check(full, &v) {
+					continue
+				}
+				taken = append(taken, value)
+				add(n, r.id, r.title, r.cwe, v, value, "matched "+r.id)
+			}
+		}
+		if rePEMHead.MatchString(line) {
+			head := rePEMHead.FindString(line)
+			// The body is on the following lines, or escaped on the same line.
+			body := line[strings.Index(line, head)+len(head):]
+			value := head
+			for j := i + 1; j < len(lines) && j <= i+60 && !strings.Contains(body, "-----END"); j++ {
+				body += " " + strings.TrimSpace(lines[j])
+			}
+			v := verdict{severity: finding.SeverityCritical, confidence: finding.ConfidenceHigh}
+			if k := rePEMBody.FindString(body); k != "" {
+				value = head
+			} else {
+				v = verdict{severity: finding.SeverityLow, confidence: finding.ConfidenceLow, review: true, note: "header without a key body"}
+			}
+			f := len(out)
+			add(n, "secret.pem", "PEM private key block", "CWE-321", v, value, "matched secret.pem")
+			out[f].Value = head + " " + rePEMBody.FindString(body)
+			out[f].Finding.Snippet = head
+		}
+		if genericSkip(path) || !containsAny(low, assignHints) || len(line) > 4000 {
 			continue
 		}
-		for _, r := range rules {
-			if !keywordHit(line, r.keywords) {
-				continue
+		matches := assignRe.FindAllStringSubmatch(line, 8)
+		if len(matches) == 0 && isEnvLike(path) {
+			if m := envRe.FindStringSubmatch(line); m != nil {
+				matches = [][]string{{m[0], m[1], m[2], "", ""}}
 			}
-			loc := r.re.FindString(line)
-			if loc == "" {
-				continue
-			}
-			if r.minEntropy > 0 && Shannon(loc) < r.minEntropy {
-				continue
-			}
-			f := finding.Finding{
-				RuleID:      r.id,
-				Title:       r.title,
-				Description: "A credential-shaped value was found in source. Rotate it if it is real and purge it from git history.",
-				Severity:    r.sev,
-				Confidence:  finding.ConfidenceHigh,
-				Category:    finding.CatSecret,
-				CWE:         r.cwe,
-				File:        path,
-				Line:        n,
-				Snippet:     redact(strings.TrimSpace(line), loc),
-				Remediation: "Revoke the credential, remove it from the repo, and load secrets from a vault or environment at runtime.",
-				Evidence:    []string{"matched " + r.id, "passed keyword prefilter and regex"},
-			}
-			downgradeSecret(&f, path, line, loc)
-			applyIgnore(&f, lines, n)
-			fs = append(fs, f)
 		}
-		if m := assignRe.FindStringSubmatch(line); len(m) == 3 {
-			val := m[2]
-			if Shannon(val) >= 3.7 && len(val) >= 16 {
-				f := finding.Finding{
-					RuleID:      "secret.entropy",
-					Title:       "high-entropy secret assignment",
-					Description: "A secret-like identifier is assigned a high-entropy string.",
-					Severity:    finding.SeverityHigh,
-					Confidence:  finding.ConfidenceMedium,
-					Category:    finding.CatSecret,
-					CWE:         "CWE-798",
-					File:        path,
-					Line:        n,
-					Snippet:     redact(strings.TrimSpace(line), val),
-					Remediation: "Move the value out of source control.",
-					Evidence:    []string{"assignment entropy " + formatEntropy(Shannon(val))},
-				}
-				downgradeSecret(&f, path, line, val)
-				applyIgnore(&f, lines, n)
-				fs = append(fs, f)
+		for _, m := range matches {
+			kw := keywordSegment(m[1])
+			val := m[2] + m[3] + m[4]
+			if kw == "" || len(val) < 16 || len(val) > 256 || overlaps(taken, val) {
+				continue
 			}
+			h := Shannon(val)
+			placeholder := placeholderReason(val, line)
+			// Placeholders made of words stay visible for review; URLs, bot names
+			// and other known non-secrets are dropped either way.
+			if why := notASecret(val); why != "" && !(placeholder != "" && why == "words or identifier") {
+				continue
+			}
+			if placeholder == "" {
+				if charClasses(val) < 2 {
+					continue
+				}
+				if reHex.MatchString(val) {
+					if len(val) < 32 || !(strings.Contains(kw, "secret") || strings.Contains(kw, "pass") || strings.Contains(kw, "key")) {
+						continue
+					}
+					if h < 3.2 {
+						continue
+					}
+				} else if h < 3.5 {
+					continue
+				}
+			} else if h < 3.7 {
+				continue
+			}
+			taken = append(taken, val)
+			v := verdict{severity: finding.SeverityHigh, confidence: finding.ConfidenceMedium}
+			if isDocs(path) {
+				v = verdict{severity: finding.SeverityLow, confidence: finding.ConfidenceLow, review: true, note: "documentation example"}
+			}
+			add(n, "secret.entropy", "high-entropy secret assignment", "CWE-798", v,
+				val, "assignment to "+kw+" identifier, entropy "+strconv.FormatFloat(h, 'f', 2, 64))
 		}
 	}
-	return fs
+	return out
+}
+
+func containsAny(s string, keys []string) bool {
+	for _, k := range keys {
+		if strings.Contains(s, k) {
+			return true
+		}
+	}
+	return len(keys) == 0
+}
+
+func overlaps(taken []string, v string) bool {
+	for _, t := range taken {
+		if strings.Contains(t, v) || strings.Contains(v, t) {
+			return true
+		}
+	}
+	return false
 }
 
 func applyIgnore(f *finding.Finding, lines []string, n int) {
@@ -128,23 +265,34 @@ func downgradeSecret(f *finding.Finding, path, line, val string) {
 	}
 }
 
+var placeholderWords = []string{"EXAMPLE", "CHANGEME", "CHANGE_ME", "CHANGE-ME", "XXXX", "YOUR-KEY", "YOUR_KEY", "YOUR-", "DUMMY", "PLACEHOLDER", "TODO", "SAMPLE", "FAKE", "TEST-", "TEST_KEY", "LOCALHOST", "SHADOW-SUITE", "REPLACE"}
+
 func placeholderReason(val, line string) string {
 	u := strings.ToUpper(val)
-	checks := []string{"EXAMPLE", "CHANGEME", "CHANGE_ME", "XXXX", "YOUR-KEY", "YOUR_KEY", "DUMMY", "PLACEHOLDER", "TODO", "SAMPLE", "FAKE", "TEST", "LOCAL", "SHADOW-SUITE", "REPLACE"}
-	for _, p := range checks {
-		if strings.Contains(u, p) {
-			return "placeholder or non-production value (" + strings.ToLower(p) + ")"
+	// Provider keys such as sk_test_ are judged by their own rule.
+	if !strings.HasPrefix(u, "SK_") && !strings.HasPrefix(u, "RK_") {
+		for _, p := range placeholderWords {
+			// URLs legitimately point at localhost.
+			if strings.Contains(u, p) && !(p == "LOCALHOST" && strings.Contains(u, "://")) {
+				return "placeholder or non-production value (" + strings.ToLower(p) + ")"
+			}
 		}
 	}
 	if strings.Contains(val, "${") || strings.Contains(val, "{{") || strings.HasPrefix(strings.TrimSpace(val), "$") {
 		return "environment or template interpolation, not a literal secret"
 	}
-	lowLine := strings.ToLower(line)
-	if strings.Contains(lowLine, "process.env") || strings.Contains(lowLine, "os.getenv") || strings.Contains(lowLine, "os.environ") {
-		return "value is read from the environment"
+	low := strings.ToLower(line)
+	if i := strings.Index(line, val); i >= 0 {
+		before := low[:i]
+		if strings.HasSuffix(strings.TrimRight(before, `"' ([`), "getenv") || strings.HasSuffix(before, "process.env[\"") || strings.HasSuffix(before, "os.environ[\"") {
+			return "value is read from the environment"
+		}
 	}
 	if strings.Contains(val, "<") && strings.Contains(val, ">") {
 		return "placeholder angle-bracket value"
+	}
+	if strings.Contains(val, "****") {
+		return "masked value"
 	}
 	if allSame(val) {
 		return "repeated-character placeholder"
@@ -162,7 +310,8 @@ func skipPath(path string) bool {
 		return true
 	}
 	switch base {
-	case "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "go.sum", "poetry.lock", "npm-shrinkwrap.json":
+	case "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "go.sum", "poetry.lock",
+		"npm-shrinkwrap.json", "uv.lock", "pipfile.lock", "cargo.lock", "gemfile.lock", "composer.lock":
 		return true
 	}
 	if strings.HasSuffix(base, ".sum") || strings.HasSuffix(base, ".min.js") || strings.HasSuffix(base, ".min.css") {
@@ -176,89 +325,31 @@ func skipPath(path string) bool {
 	return false
 }
 
-func prefilterHit(line string) bool {
-	low := strings.ToLower(line)
-	for _, k := range prefilter {
-		if strings.Contains(low, k) {
-			return true
-		}
-	}
-	return false
-}
-
-func keywordHit(line string, keys []string) bool {
-	if len(keys) == 0 {
-		return true
-	}
-	for _, k := range keys {
-		if strings.Contains(line, k) || strings.Contains(strings.ToLower(line), strings.ToLower(k)) {
-			return true
-		}
-	}
-	return false
-}
-
-// ScanText scans arbitrary text (used for git history diffs).
-func ScanText(path string, text string) []finding.Finding {
-	return ScanFile(path, []byte(text))
-}
-
 // Shannon returns Shannon entropy in bits per character.
 func Shannon(s string) float64 {
 	if s == "" {
 		return 0
 	}
 	freq := map[rune]int{}
+	var order []rune
 	for _, r := range s {
+		if freq[r] == 0 {
+			order = append(order, r)
+		}
 		freq[r]++
 	}
 	var h float64
 	n := float64(len([]rune(s)))
-	for _, c := range freq {
-		p := float64(c) / n
+	for _, r := range order {
+		p := float64(freq[r]) / n
 		h -= p * math.Log2(p)
 	}
 	return h
 }
 
-func formatEntropy(h float64) string {
-	return strings.TrimRight(strings.TrimRight(fmtFloat(h), "0"), ".")
-}
-
-func fmtFloat(h float64) string {
-	// two decimal places without importing fmt in the hot path signature noise
-	n := int(h*100 + 0.5)
-	return itoa(n/100) + "." + pad2(n%100)
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b [12]byte
-	i := len(b)
-	for n > 0 {
-		i--
-		b[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(b[i:])
-}
-
-func pad2(n int) string {
-	if n < 10 {
-		return "0" + itoa(n)
-	}
-	return itoa(n)
-}
-
 func allSame(s string) bool {
-	if s == "" {
-		return true
-	}
-	r0 := rune(s[0])
-	for _, r := range s {
-		if r != r0 {
+	for i := 1; i < len(s); i++ {
+		if s[i] != s[0] {
 			return false
 		}
 	}
@@ -281,11 +372,11 @@ func redact(line, secret string) string {
 	if len(secret) <= 8 {
 		return strings.ReplaceAll(line, secret, "********")
 	}
-	masked := secret[:4] + strings.Repeat("*", len(secret)-8) + secret[len(secret)-4:]
+	masked := secret[:4] + strings.Repeat("*", min(len(secret)-8, 40)) + secret[len(secret)-4:]
 	return strings.ReplaceAll(line, secret, masked)
 }
 
 // LooksLikeSecret is exported for tests.
 func LooksLikeSecret(s string) bool {
-	return placeholderReason(s, s) == "" && Shannon(s) >= 3.7
+	return placeholderReason(s, s) == "" && notASecret(s) == "" && Shannon(s) >= 3.5
 }

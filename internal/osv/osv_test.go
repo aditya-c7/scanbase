@@ -27,9 +27,7 @@ func TestAuditMock(t *testing.T) {
 			t.Fatal(err)
 		}
 		resp := queryBatchResp{}
-		resp.Results = make([]struct {
-			Vulns []vulnRecord `json:"vulns"`
-		}, len(req.Queries))
+		resp.Results = make([]queryResult, len(req.Queries))
 		if len(resp.Results) > 0 {
 			v := vulnRecord{ID: "GHSA-test", Summary: "bad", Aliases: []string{"CVE-2020-0001"}}
 			v.Severity = append(v.Severity, struct {
@@ -68,7 +66,7 @@ func TestCVSSAndLockfiles(t *testing.T) {
 		{Path: "package.json", Rel: "package.json", Content: []byte(`{"dependencies":{"lodash":"^4.17.0"}}`)},
 	}
 	pkgs, drift := ResolvePackages(files)
-	if len(pkgs) < 2 {
+	if len(pkgs) != 1 || pkgs[0].Version != "4.17.20" {
 		t.Fatalf("pkgs=%#v", pkgs)
 	}
 	for _, p := range pkgs {

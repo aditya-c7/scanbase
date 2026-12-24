@@ -217,7 +217,7 @@ func (a *analyzer) findInsecureCookies() {
 				Confidence:  finding.ConfidenceHigh,
 				Category:    finding.CatCookie,
 				CWE:         "CWE-614",
-				OWASP:       "A05:2021-Security Misconfiguration",
+				OWASP:       "A02:2025-Security Misconfiguration",
 				File:        a.path,
 				Line:        line,
 				Remediation: "Set HttpOnly: true, Secure: true, and SameSite on authentication cookies.",

@@ -1,3 +1,4 @@
+// Package report renders scan results as text, JSON, SARIF, Markdown and HTML.
 package report
 
 import (
@@ -7,13 +8,42 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aditya-c7/scanbase/internal/codeframe"
 	"github.com/aditya-c7/scanbase/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
-const Version = "2.0.0"
+// Version is the scanbase release.
+const Version = "3.0.0"
+
+// Options tunes rendering.
+type Options struct {
+	Color      bool
+	ShowReview bool // include review-tier findings in text output
+	Verbose    bool // one frame per finding instead of grouping repeats
+	Width      int
+}
+
+// Formats lists the accepted output formats.
+var Formats = []string{"text", "json", "sarif", "md", "markdown", "html", "github"}
+
+// ValidFormat reports whether format is supported.
+func ValidFormat(format string) bool {
+	for _, f := range Formats {
+		if strings.EqualFold(f, format) {
+			return true
+		}
+	}
+	return false
+}
 
 // Write renders findings in the requested format.
 func Write(w io.Writer, format string, res engine.ScanResult, color bool) error {
+	return WriteOptions(w, format, res, Options{Color: color, ShowReview: true})
+}
+
+// WriteOptions renders findings with explicit options.
+func WriteOptions(w io.Writer, format string, res engine.ScanResult, o Options) error {
 	switch strings.ToLower(format) {
 	case "json":
 		return writeJSON(w, res)
@@ -23,85 +53,194 @@ func Write(w io.Writer, format string, res engine.ScanResult, color bool) error 
 		return writeMD(w, res)
 	case "html":
 		return writeHTML(w, res)
-	default:
-		return writeText(w, res, color)
+	case "github":
+		return writeGitHub(w, res)
+	case "", "text":
+		return writeText(w, res, o)
 	}
+	return fmt.Errorf("unknown format %q (want %s)", format, strings.Join(Formats, ", "))
+}
+
+// noDash keeps generated reports free of long dashes.
+var noDash = strings.NewReplacer("\u2014", "-", "\u2013", "-")
+
+// clean returns a copy of fs with credential-looking values masked.
+func clean(fs []engine.Finding) []engine.Finding {
+	out := make([]engine.Finding, len(fs))
+	for i, f := range fs {
+		f.Snippet = codeframe.Redact(f.Snippet)
+		f.FixSnippet = codeframe.Redact(f.FixSnippet)
+		f.FixDiff = codeframe.Redact(f.FixDiff)
+		if f.Trace != nil {
+			tr := append([]engine.TraceStep(nil), f.Trace...)
+			for j := range tr {
+				tr[j].Code = codeframe.Redact(tr[j].Code)
+			}
+			f.Trace = tr
+		}
+		out[i] = f
+	}
+	return out
+}
+
+func sources(res engine.ScanResult) *codeframe.Files {
+	return codeframe.NewFiles(res.Root, res.Sources, res.Findings)
 }
 
 func writeJSON(w io.Writer, res engine.ScanResult) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
-	return enc.Encode(map[string]any{
+	a := BuildAudit(res)
+	out := map[string]any{
 		"tool":     "scanbase",
 		"version":  Version,
 		"root":     res.Root,
 		"files":    res.Files,
 		"duration": res.Duration.String(),
-		"risk":     engine.RiskScore(res.Findings),
+		"grade":    a.Grade,
+		"risk":     a.Risk,
 		"counts":   engine.Counts(res.Findings),
 		"warnings": res.Warnings,
-		"findings": res.Findings,
-	})
+		"surface":  res.Surface,
+		"phases":   res.Phases,
+		"findings": clean(res.Findings),
+	}
+	if res.Diff != nil {
+		out["diff"] = res.Diff
+	}
+	if len(res.Skipped) > 0 {
+		out["skipped"] = res.Skipped
+	}
+	return enc.Encode(out)
 }
 
-func writeText(w io.Writer, res engine.ScanResult, color bool) error {
-	graded := engine.GradeFindings(res.Findings)
-	c := engine.Counts(graded)
-	risk := engine.RiskScore(graded)
-	audit := BuildAudit(res)
-	review, suppressed := 0, 0
-	for _, f := range res.Findings {
+type tally struct{ confirmed, likely, review, suppressed int }
+
+func tiers(fs []engine.Finding) tally {
+	var t tally
+	for _, f := range fs {
 		switch f.Tier {
-		case "review":
-			review++
-		case "suppressed":
-			suppressed++
+		case finding.TierConfirmed:
+			t.confirmed++
+		case finding.TierLikely:
+			t.likely++
+		case finding.TierReview:
+			t.review++
+		case finding.TierSuppressed:
+			t.suppressed++
 		}
 	}
-	header := fmt.Sprintf("scanbase  %s  grade=%s  files=%d  findings=%d  risk=%d/100  %s",
-		res.Root, audit.Grade, res.Files, len(res.Findings), risk, res.Duration.Round(time.Millisecond))
-	fmt.Fprintln(w, paint(color, "1;36", header))
-	fmt.Fprintf(w, "  tiers  confirmed+likely grade inputs=%d  review=%d  suppressed=%d\n", len(graded), review, suppressed)
-	fmt.Fprintf(w, "  %s  %s  %s  %s\n\n",
-		paint(color, "1;35", fmt.Sprintf("CRIT %d", c[engine.SeverityCritical])),
-		paint(color, "1;31", fmt.Sprintf("HIGH %d", c[engine.SeverityHigh])),
-		paint(color, "1;33", fmt.Sprintf("MED  %d", c[engine.SeverityMedium])),
-		paint(color, "1;34", fmt.Sprintf("LOW  %d", c[engine.SeverityLow])),
-	)
+	return t
+}
+
+// DiffLine summarises a diff-mode scan, or returns "".
+func DiffLine(res engine.ScanResult) string {
+	d := res.Diff
+	if d == nil {
+		return ""
+	}
+	base := d.Base
+	if d.MergeBase != "" {
+		base += " (merge-base " + d.MergeBase[:min(8, len(d.MergeBase))] + ")"
+	}
+	return fmt.Sprintf("diff vs %s  changed files %d  new %d  existing hidden %d", base, d.ChangedFiles, d.New, d.Existing)
+}
+
+// Summary is the one-line scan result.
+func Summary(res engine.ScanResult) string {
+	a := BuildAudit(res)
+	t := tiers(res.Findings)
+	return fmt.Sprintf("grade=%s  confirmed=%d likely=%d review=%d suppressed=%d  files=%d  findings=%d  risk=%d/100  %s",
+		a.Grade, t.confirmed, t.likely, t.review, t.suppressed, res.Files, len(res.Findings), a.Risk, res.Duration.Round(time.Millisecond))
+}
+
+func writeText(w io.Writer, res engine.ScanResult, o Options) error {
+	var b strings.Builder
+	p := func(code, s string) string { return paint(o.Color, code, s) }
+	a := BuildAudit(res)
+	fmt.Fprintln(&b, p("1;36", "scanbase "+Version+"  "+codeframe.Clean(res.Root)))
+	fmt.Fprintln(&b, "  "+Summary(res))
+	fmt.Fprintf(&b, "  %s  %s  %s  %s\n",
+		p("1;35", fmt.Sprintf("CRIT %d", a.Counts[engine.SeverityCritical])),
+		p("1;31", fmt.Sprintf("HIGH %d", a.Counts[engine.SeverityHigh])),
+		p("1;33", fmt.Sprintf("MED %d", a.Counts[engine.SeverityMedium])),
+		p("1;34", fmt.Sprintf("LOW %d", a.Counts[engine.SeverityLow])))
+	if d := DiffLine(res); d != "" {
+		fmt.Fprintln(&b, "  "+d)
+	}
 	for _, warn := range res.Warnings {
-		fmt.Fprintln(w, paint(color, "33", "warning: "+warn))
+		fmt.Fprintln(&b, p("33", "warning: "+codeframe.Clean(warn)))
 	}
-	if len(res.Findings) == 0 {
-		fmt.Fprintln(w, paint(color, "32", "no findings"))
-		return nil
-	}
+	b.WriteByte('\n')
+
+	var shown []engine.Finding
+	hidden := 0
 	for _, f := range res.Findings {
-		sev := strings.ToUpper(string(f.Severity))
-		fmt.Fprintf(w, "%s  %s  %s:%d  %s/%s  p%d\n", paintSev(color, f.Severity, fmt.Sprintf("%-8s", sev)), f.RuleID, f.File, f.Line, f.Tier, f.Confidence, f.Priority)
-		fmt.Fprintf(w, "         %s\n", f.Title)
-		for _, ev := range f.Evidence {
-			fmt.Fprintf(w, "         - %s\n", ev)
+		if f.Tier == finding.TierReview && !o.ShowReview {
+			hidden++
+			continue
 		}
-		if f.Snippet != "" {
-			fmt.Fprintf(w, "         %s\n", paint(color, "2", f.Snippet))
+		shown = append(shown, f)
+	}
+	key := func(f engine.Finding) string { return f.RuleID + "\x00" + f.File }
+	repeats := map[string][]string{}
+	for _, f := range shown {
+		repeats[key(f)] = append(repeats[key(f)], fmt.Sprint(f.Line))
+	}
+	src := sources(res)
+	done := map[string]bool{}
+	explained := map[string]bool{}
+	for _, f := range shown {
+		k := key(f)
+		if done[k] && !o.Verbose {
+			continue
 		}
-		if len(f.Trace) > 0 {
-			fmt.Fprintf(w, "         trace:")
-			parts := make([]string, 0, len(f.Trace))
-			for _, st := range f.Trace {
-				parts = append(parts, fmt.Sprintf("%s@%d", st.Kind, st.Line))
+		done[k] = true
+		// Lower severities stay on one line so the serious frames stand out.
+		if !o.Verbose && f.Severity.Rank() < engine.SeverityHigh.Rank() {
+			line := fmt.Sprintf("%s  %s  %s:%d  %s", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, codeframe.Redact(f.Title))
+			if n := len(repeats[k]); n > 1 {
+				line += fmt.Sprintf("  (+%d more)", n-1)
 			}
-			fmt.Fprintf(w, " %s\n", strings.Join(parts, " → "))
+			fmt.Fprintln(&b, codeframe.Clean(line))
+			continue
 		}
-		if f.CWE != "" {
-			fmt.Fprintf(w, "         %s", f.CWE)
-			if f.OWASP != "" {
-				fmt.Fprintf(w, "  %s", f.OWASP)
-			}
-			fmt.Fprintln(w)
+		b.WriteString(codeframe.Render(f, src, codeframe.Options{Color: o.Color, Width: o.Width, Context: contextLines(o), Compact: !o.Verbose, NoWhy: explained[f.RuleID] && !o.Verbose}))
+		explained[f.RuleID] = true
+		if lines := repeats[k]; len(lines) > 1 && !o.Verbose {
+			fmt.Fprintf(&b, "  = also: same rule at line %s (--verbose to expand)\n", strings.Join(lines[1:], ", "))
 		}
-		fmt.Fprintln(w)
+		b.WriteByte('\n')
+	}
+	if len(shown) == 0 {
+		fmt.Fprintln(&b, p("32", "no findings to show"))
+	}
+	if hidden > 0 {
+		fmt.Fprintf(&b, "%d review-tier findings hidden (--show-review)\n", hidden)
+	}
+	if len(shown) > 0 {
+		fmt.Fprintln(&b, "next: scanbase fix (preview safe fixes)  |  scanbase explain <rule>")
+	}
+	_, err := io.WriteString(w, noDash.Replace(b.String()))
+	return err
+}
+
+func writeGitHub(w io.Writer, res engine.ScanResult) error {
+	data := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+	prop := strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
+	for _, f := range clean(res.Findings) {
+		if f.Tier == finding.TierSuppressed || f.Tier == finding.TierReview {
+			continue
+		}
+		level := sarifLevel(f.Severity)
+		if level == "note" {
+			level = "notice"
+		}
+		if _, err := fmt.Fprintf(w, "::%s file=%s,line=%d,col=%d,title=%s::%s\n", level, prop.Replace(repoPath(res, f.File)),
+			max(1, f.Line), max(1, f.Column), prop.Replace(f.RuleID), data.Replace(noDash.Replace(codeframe.Redact(f.Title)))); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -113,187 +252,9 @@ func paint(color bool, code, s string) string {
 	return "\x1b[" + code + "m" + s + "\x1b[0m"
 }
 
-func paintSev(color bool, sev engine.Severity, s string) string {
-	switch sev {
-	case engine.SeverityCritical:
-		return paint(color, "1;35", s)
-	case engine.SeverityHigh:
-		return paint(color, "1;31", s)
-	case engine.SeverityMedium:
-		return paint(color, "1;33", s)
-	default:
-		return paint(color, "1;34", s)
+func contextLines(o Options) int {
+	if o.Verbose {
+		return 2
 	}
-}
-
-type sarifLog struct {
-	Schema  string     `json:"$schema"`
-	Version string     `json:"version"`
-	Runs    []sarifRun `json:"runs"`
-}
-
-type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
-}
-
-type sarifTool struct {
-	Driver sarifDriver `json:"driver"`
-}
-
-type sarifDriver struct {
-	Name           string      `json:"name"`
-	Version        string      `json:"version"`
-	InformationURI string      `json:"informationUri"`
-	Rules          []sarifRule `json:"rules"`
-}
-
-type sarifRule struct {
-	ID               string            `json:"id"`
-	Name             string            `json:"name"`
-	ShortDescription sarifMessage      `json:"shortDescription"`
-	HelpURI          string            `json:"helpUri,omitempty"`
-	Properties       map[string]string `json:"properties,omitempty"`
-}
-
-type sarifResult struct {
-	RuleID       string            `json:"ruleId"`
-	Level        string            `json:"level"`
-	Message      sarifMessage      `json:"message"`
-	Locations    []sarifLocation   `json:"locations"`
-	CodeFlows    []sarifCodeFlow   `json:"codeFlows,omitempty"`
-	Fingerprints map[string]string `json:"fingerprints,omitempty"`
-}
-
-type sarifMessage struct {
-	Text string `json:"text"`
-}
-
-type sarifLocation struct {
-	PhysicalLocation sarifPhysical `json:"physicalLocation"`
-}
-
-type sarifPhysical struct {
-	ArtifactLocation sarifArtifact `json:"artifactLocation"`
-	Region           sarifRegion   `json:"region"`
-}
-
-type sarifArtifact struct {
-	URI string `json:"uri"`
-}
-
-type sarifRegion struct {
-	StartLine   int `json:"startLine"`
-	StartColumn int `json:"startColumn,omitempty"`
-}
-
-type sarifCodeFlow struct {
-	ThreadFlows []sarifThreadFlow `json:"threadFlows"`
-}
-
-type sarifThreadFlow struct {
-	Locations []sarifThreadLoc `json:"locations"`
-}
-
-type sarifThreadLoc struct {
-	Location sarifLocation `json:"location"`
-	Kinds    []string      `json:"kinds,omitempty"`
-}
-
-func writeSARIF(w io.Writer, res engine.ScanResult) error {
-	rules := map[string]sarifRule{}
-	var results []sarifResult
-	for _, f := range res.Findings {
-		if _, ok := rules[f.RuleID]; !ok {
-			rules[f.RuleID] = sarifRule{
-				ID:               f.RuleID,
-				Name:             f.RuleID,
-				ShortDescription: sarifMessage{Text: f.Title},
-				Properties:       map[string]string{"cwe": f.CWE, "owasp": f.OWASP},
-			}
-		}
-		line := f.Line
-		if line < 1 {
-			line = 1
-		}
-		r := sarifResult{
-			RuleID:  f.RuleID,
-			Level:   sarifLevel(f.Severity),
-			Message: sarifMessage{Text: f.Title + ": " + f.Description},
-			Locations: []sarifLocation{{
-				PhysicalLocation: sarifPhysical{
-					ArtifactLocation: sarifArtifact{URI: f.File},
-					Region:           sarifRegion{StartLine: line, StartColumn: f.Column},
-				},
-			}},
-			Fingerprints: map[string]string{"scanbase/v1": f.Fingerprint},
-		}
-		if len(f.Trace) > 0 {
-			var locs []sarifThreadLoc
-			for _, st := range f.Trace {
-				sl := st.Line
-				if sl < 1 {
-					sl = 1
-				}
-				locs = append(locs, sarifThreadLoc{
-					Location: sarifLocation{PhysicalLocation: sarifPhysical{
-						ArtifactLocation: sarifArtifact{URI: st.File},
-						Region:           sarifRegion{StartLine: sl, StartColumn: st.Column},
-					}},
-					Kinds: []string{string(st.Kind)},
-				})
-			}
-			r.CodeFlows = []sarifCodeFlow{{ThreadFlows: []sarifThreadFlow{{Locations: locs}}}}
-		}
-		results = append(results, r)
-	}
-	var ruleList []sarifRule
-	for _, r := range rules {
-		ruleList = append(ruleList, r)
-	}
-	log := sarifLog{
-		Schema:  "https://json.schemastore.org/sarif-2.1.0.json",
-		Version: "2.1.0",
-		Runs: []sarifRun{{
-			Tool: sarifTool{Driver: sarifDriver{
-				Name:           "scanbase",
-				Version:        Version,
-				InformationURI: "https://github.com/aditya-c7/scanbase",
-				Rules:          ruleList,
-			}},
-			Results: results,
-		}},
-	}
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(log)
-}
-
-func sarifLevel(s engine.Severity) string {
-	switch s {
-	case engine.SeverityCritical, engine.SeverityHigh:
-		return "error"
-	case engine.SeverityMedium:
-		return "warning"
-	default:
-		return "note"
-	}
-}
-
-// ValidSARIF checks required SARIF 2.1.0 fields.
-func ValidSARIF(data []byte) error {
-	var log sarifLog
-	if err := json.Unmarshal(data, &log); err != nil {
-		return err
-	}
-	if log.Version != "2.1.0" {
-		return fmt.Errorf("version %q", log.Version)
-	}
-	if len(log.Runs) == 0 {
-		return fmt.Errorf("no runs")
-	}
-	if log.Runs[0].Tool.Driver.Name == "" {
-		return fmt.Errorf("missing tool name")
-	}
-	return nil
+	return 1
 }

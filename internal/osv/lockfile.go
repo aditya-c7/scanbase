@@ -2,406 +2,409 @@ package osv
 
 import (
 	"encoding/json"
+	"path"
 	"path/filepath"
-	"regexp"
+	"sort"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
-// ResolvePackages prefers lockfiles and records drift between lockfiles.
-func ResolvePackages(files []Manifest) (pkgs []Package, drift []Drift) {
-	type hit struct {
-		pkg  Package
-		lock string
-	}
-	byEco := map[string][]hit{}
-	hasLock := map[string]bool{}
-	var manifests []Manifest
-
-	for _, f := range files {
-		base := filepath.Base(f.Path)
-		switch base {
-		case "package-lock.json":
-			hasLock["npm"] = true
-			for _, p := range parsePackageLock(f) {
-				byEco["npm"] = append(byEco["npm"], hit{p, "package-lock.json"})
-			}
-		case "npm-shrinkwrap.json":
-			hasLock["npm"] = true
-			for _, p := range parsePackageLock(f) {
-				p.File = f.Rel
-				byEco["npm"] = append(byEco["npm"], hit{p, "npm-shrinkwrap.json"})
-			}
-		case "bun.lock":
-			hasLock["npm"] = true
-			for _, p := range parseBunLock(f) {
-				byEco["npm"] = append(byEco["npm"], hit{p, "bun.lock"})
-			}
-		case "pnpm-lock.yaml":
-			hasLock["npm"] = true
-			for _, p := range parsePNPM(f) {
-				byEco["npm"] = append(byEco["npm"], hit{p, "pnpm-lock.yaml"})
-			}
-		case "yarn.lock":
-			hasLock["npm"] = true
-			for _, p := range parseYarn(f) {
-				byEco["npm"] = append(byEco["npm"], hit{p, "yarn.lock"})
-			}
-		case "poetry.lock":
-			hasLock["pypi"] = true
-			for _, p := range parsePoetry(f) {
-				byEco["pypi"] = append(byEco["pypi"], hit{p, "poetry.lock"})
-			}
-		case "go.mod":
-			for _, p := range parseGoMod(f) {
-				p.Resolved = true
-				pkgs = append(pkgs, p)
-			}
-		case "package.json", "requirements.txt":
-			manifests = append(manifests, f)
-		}
-	}
-
-	// Drift: same package, different resolved versions across lockfiles.
-	type verSrc struct{ version, lock, file string }
-	seen := map[string][]verSrc{}
-	for _, eco := range []string{"npm", "pypi"} {
-		for _, h := range byEco[eco] {
-			key := eco + "|" + h.pkg.Name
-			seen[key] = append(seen[key], verSrc{h.pkg.Version, h.lock, h.pkg.File})
-		}
-	}
-	for key, vers := range seen {
-		uniq := map[string]verSrc{}
-		for _, v := range vers {
-			uniq[v.lock] = v
-		}
-		if len(uniq) < 2 {
-			continue
-		}
-		versions := map[string]bool{}
-		var parts []string
-		for _, v := range uniq {
-			versions[v.version] = true
-			parts = append(parts, v.lock+"="+v.version)
-		}
-		if len(versions) > 1 {
-			name := key[strings.Index(key, "|")+1:]
-			drift = append(drift, Drift{Name: name, Detail: strings.Join(parts, ", ")})
-		}
-	}
-
-	emitted := map[string]bool{}
-	for _, eco := range []string{"npm", "pypi"} {
-		for _, h := range byEco[eco] {
-			id := h.pkg.Ecosystem + "|" + h.pkg.Name + "|" + h.pkg.Version + "|" + h.lock
-			if emitted[id] {
-				continue
-			}
-			emitted[id] = true
-			h.pkg.Resolved = true
-			h.pkg.Lockfile = h.lock
-			pkgs = append(pkgs, h.pkg)
-		}
-	}
-
-	for _, f := range manifests {
-		base := filepath.Base(f.Path)
-		if base == "package.json" && !hasLock["npm"] {
-			for _, p := range parsePackageJSON(f) {
-				p.Unresolved = true
-				pkgs = append(pkgs, p)
-			}
-		}
-		if base == "requirements.txt" && !hasLock["pypi"] {
-			for _, p := range parseRequirements(f) {
-				p.Unresolved = p.Version == "" || strings.ContainsAny(p.Version, "<>~")
-				pkgs = append(pkgs, p)
-			}
-		}
-	}
-	return pkgs, drift
+// Inventory is the deterministic dependency inventory of a source tree.
+type Inventory struct {
+	// Packages is one inventory per (directory, ecosystem), taken from the primary lockfile.
+	Packages []Package
+	// Locked holds every entry of every lockfile, used for drift and tamper checks.
+	Locked []Package
+	// Drifts holds at most one grouped disagreement per lockfile pair.
+	Drifts []Drift
 }
 
-// Drift is a lockfile disagreement.
+// Drift is a grouped disagreement between two lockfiles of one project.
 type Drift struct {
-	Name   string
-	Detail string
+	Dir          string
+	Ecosystem    string
+	FileA, FileB string
+	Items        []DriftItem
+	// PlatformOnly counts differing os/cpu specific packages that were left out of Items.
+	PlatformOnly int
 }
 
-func parsePackageLock(f Manifest) []Package {
-	var raw struct {
-		LockfileVersion int `json:"lockfileVersion"`
-		Packages        map[string]struct {
-			Version string `json:"version"`
-			Dev     bool   `json:"dev"`
-		} `json:"packages"`
-		Dependencies map[string]struct {
-			Version      string                     `json:"version"`
-			Dev          bool                       `json:"dev"`
-			Dependencies map[string]json.RawMessage `json:"dependencies"`
-		} `json:"dependencies"`
-	}
-	if err := json.Unmarshal(f.Content, &raw); err != nil {
-		return nil
-	}
-	var out []Package
-	if len(raw.Packages) > 0 {
-		for path, meta := range raw.Packages {
-			if path == "" || meta.Version == "" {
-				continue
-			}
-			name := path
-			if i := strings.LastIndex(path, "node_modules/"); i >= 0 {
-				name = path[i+len("node_modules/"):]
-			}
-			out = append(out, Package{Name: name, Version: meta.Version, Ecosystem: "npm", File: f.Rel, Dev: meta.Dev})
+// DriftItem is one package whose resolved version sets differ.
+type DriftItem struct {
+	Name             string
+	VersionsA        []string
+	VersionsB        []string
+	Direct, Optional bool
+	Dev              bool
+}
+
+// ResolvePackages prefers lockfiles and records grouped drift between lockfiles.
+func ResolvePackages(files []Manifest) ([]Package, []Drift) {
+	inv := ResolveInventory(files)
+	return inv.Packages, inv.Drifts
+}
+
+var lockKinds = map[string]struct {
+	eco  string
+	rank int
+}{
+	"npm-shrinkwrap.json": {"npm", 0},
+	"package-lock.json":   {"npm", 1},
+	"pnpm-lock.yaml":      {"npm", 2},
+	"yarn.lock":           {"npm", 3},
+	"bun.lock":            {"npm", 4},
+	"uv.lock":             {"PyPI", 0},
+	"poetry.lock":         {"PyPI", 1},
+	"Pipfile.lock":        {"PyPI", 2},
+	"Cargo.lock":          {"crates.io", 0},
+	"Gemfile.lock":        {"RubyGems", 0},
+	"go.mod":              {"Go", 0},
+	"go.sum":              {"Go", 1},
+}
+
+type project map[string]Manifest // rel path -> file
+
+func dirOf(rel string) string { return path.Dir(filepath.ToSlash(rel)) }
+
+func (p project) get(dir, name string) (Manifest, bool) {
+	m, ok := p[path.Join(dir, name)]
+	return m, ok
+}
+
+// ResolveInventory parses every supported lockfile and manifest. Output order is deterministic.
+func ResolveInventory(files []Manifest) Inventory {
+	proj := project{}
+	var rels []string
+	for _, f := range files {
+		rel := filepath.ToSlash(f.Rel)
+		if _, ok := proj[rel]; !ok {
+			rels = append(rels, rel)
 		}
-		return out
+		if f.Lines == nil {
+			f.Lines = strings.Split(strings.ReplaceAll(string(f.Content), "\r\n", "\n"), "\n")
+		}
+		proj[rel] = f
 	}
-	var walk func(map[string]struct {
-		Version      string                     `json:"version"`
-		Dev          bool                       `json:"dev"`
-		Dependencies map[string]json.RawMessage `json:"dependencies"`
-	})
-	// v1 fallback
-	for name, meta := range raw.Dependencies {
-		if meta.Version == "" {
+	sort.Strings(rels)
+
+	type group struct{ dir, eco string }
+	locks := map[group][]string{}
+	var groups []group
+	for _, rel := range rels {
+		k, ok := lockKinds[path.Base(rel)]
+		if !ok {
 			continue
 		}
-		out = append(out, Package{Name: name, Version: meta.Version, Ecosystem: "npm", File: f.Rel, Dev: meta.Dev})
+		g := group{dirOf(rel), k.eco}
+		if _, seen := locks[g]; !seen {
+			groups = append(groups, g)
+		}
+		locks[g] = append(locks[g], rel)
 	}
-	_ = walk
-	return out
-}
 
-func parseBunLock(f Manifest) []Package {
-	text := stripJSONC(string(f.Content))
-	var raw struct {
-		Packages map[string]json.RawMessage `json:"packages"`
-	}
-	if err := json.Unmarshal([]byte(text), &raw); err != nil {
-		return parseBunLockLines(f)
-	}
-	var out []Package
-	for name, rawPkg := range raw.Packages {
-		var arr []any
-		version := ""
-		if err := json.Unmarshal(rawPkg, &arr); err == nil && len(arr) > 0 {
-			if s, ok := arr[0].(string); ok {
-				version = versionFromSpec(s)
+	var inv Inventory
+	covered := map[group]bool{}
+	for _, g := range groups {
+		rs := locks[g]
+		sort.SliceStable(rs, func(i, j int) bool {
+			return lockKinds[path.Base(rs[i])].rank < lockKinds[path.Base(rs[j])].rank
+		})
+		if pm := packageManager(proj, g.dir); g.eco == "npm" && pm != "" {
+			sort.SliceStable(rs, func(i, j int) bool {
+				return strings.HasPrefix(path.Base(rs[i]), pm) && !strings.HasPrefix(path.Base(rs[j]), pm)
+			})
+		}
+		parsed := map[string][]Package{}
+		var used []string
+		for _, rel := range rs {
+			pkgs := parseLock(proj, rel)
+			for i := range pkgs {
+				pkgs[i].Lockfile = path.Base(rel)
+				pkgs[i].LockDir = g.dir
+				pkgs[i].File = proj[rel].Rel
+				pkgs[i].Resolved = true
+				pkgs[i].Ecosystem = g.eco
 			}
-		} else {
-			var obj struct {
-				Version string `json:"version"`
-			}
-			if json.Unmarshal(rawPkg, &obj) == nil {
-				version = obj.Version
+			if len(pkgs) > 0 {
+				parsed[rel] = pkgs
+				used = append(used, rel)
 			}
 		}
-		if version == "" {
+		if len(used) == 0 {
 			continue
 		}
-		pkgName := name
-		if i := strings.LastIndex(name, "node_modules/"); i >= 0 {
-			pkgName = name[i+len("node_modules/"):]
-		}
-		out = append(out, Package{Name: pkgName, Version: version, Ecosystem: "npm", File: f.Rel})
-	}
-	return out
-}
-
-func parseBunLockLines(f Manifest) []Package {
-	var out []Package
-	re := regexp.MustCompile(`"([^"]+)":\s*\["([^"]+)"`)
-	for _, m := range re.FindAllStringSubmatch(string(f.Content), -1) {
-		out = append(out, Package{Name: m[1], Version: versionFromSpec(m[2]), Ecosystem: "npm", File: f.Rel})
-	}
-	return out
-}
-
-func versionFromSpec(spec string) string {
-	// lodash@4.17.21 or @scope/pkg@1.2.3
-	if strings.HasPrefix(spec, "@") {
-		if i := strings.LastIndex(spec, "@"); i > 0 {
-			return spec[i+1:]
-		}
-	}
-	if i := strings.LastIndex(spec, "@"); i >= 0 {
-		return spec[i+1:]
-	}
-	return spec
-}
-
-func parsePNPM(f Manifest) []Package {
-	var raw struct {
-		Packages map[string]struct {
-			Dev bool `json:"dev"`
-		} `json:"packages"`
-	}
-	if err := yaml.Unmarshal(f.Content, &raw); err != nil {
-		return nil
-	}
-	var out []Package
-	for key, meta := range raw.Packages {
-		name, ver := splitPNPMKey(key)
-		if name == "" || ver == "" {
-			continue
-		}
-		out = append(out, Package{Name: name, Version: ver, Ecosystem: "npm", File: f.Rel, Dev: meta.Dev})
-	}
-	return out
-}
-
-func splitPNPMKey(key string) (string, string) {
-	key = strings.TrimPrefix(key, "/")
-	// /lodash/4.17.21 or /@scope/name/1.0.0 or lodash@4.17.21
-	if strings.Contains(key, "@") && !strings.HasPrefix(key, "@") {
-		name, ver, ok := strings.Cut(key, "@")
-		if ok {
-			return name, ver
-		}
-	}
-	if strings.HasPrefix(key, "@") {
-		// @scope/name/1.2.3 or @scope/name@1.2.3
-		if i := strings.LastIndex(key, "@"); i > 0 {
-			return key[:i], key[i+1:]
-		}
-		parts := strings.Split(key, "/")
-		if len(parts) >= 3 {
-			return parts[0] + "/" + parts[1], parts[2]
-		}
-	}
-	parts := strings.Split(key, "/")
-	if len(parts) >= 2 {
-		return parts[0], parts[1]
-	}
-	return "", ""
-}
-
-func parseYarn(f Manifest) []Package {
-	var out []Package
-	var names []string
-	for _, line := range f.Lines {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if !strings.HasPrefix(line, " ") && strings.HasSuffix(strings.TrimSpace(line), ":") {
-			header := strings.TrimSuffix(strings.TrimSpace(line), ":")
-			header = strings.Trim(header, `"`)
-			names = names[:0]
-			for _, part := range strings.Split(header, ",") {
-				part = strings.TrimSpace(strings.Trim(part, `"`))
-				names = append(names, yarnName(part))
-			}
-			continue
-		}
-		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(trim, "version ") && len(names) > 0 {
-			ver := strings.Trim(strings.TrimPrefix(trim, "version "), `"`)
-			for _, name := range names {
-				if name == "" {
-					continue
+		covered[g] = true
+		// go.sum lists more than the build list: it only stands in when go.mod yields nothing.
+		if g.eco == "Go" {
+			primary := parsed[used[0]]
+			if len(used) > 1 {
+				sums := map[string]string{}
+				for _, p := range parsed[used[1]] {
+					sums[p.Name+"@"+p.Version] = p.Integrity
 				}
-				out = append(out, Package{Name: name, Version: ver, Ecosystem: "npm", File: f.Rel})
+				for i := range primary {
+					primary[i].Integrity = sums[primary[i].Key()]
+				}
+			}
+			inv.Packages = append(inv.Packages, primary...)
+			inv.Locked = append(inv.Locked, primary...)
+			continue
+		}
+		inv.Packages = append(inv.Packages, parsed[used[0]]...)
+		for _, rel := range used {
+			inv.Locked = append(inv.Locked, parsed[rel]...)
+		}
+		for i := 1; i < len(used); i++ {
+			if d, ok := compareLocks(parsed[used[0]], parsed[used[i]]); ok {
+				d.Dir, d.Ecosystem = g.dir, g.eco
+				d.FileA, d.FileB = proj[used[0]].Rel, proj[used[i]].Rel
+				inv.Drifts = append(inv.Drifts, d)
 			}
 		}
 	}
-	return out
-}
 
-func yarnName(spec string) string {
-	spec = strings.TrimSpace(spec)
-	if strings.HasPrefix(spec, "@") {
-		if i := strings.Index(spec[1:], "@"); i >= 0 {
-			return spec[:i+1]
+	// Manifest fallback only for projects without a lockfile.
+	isCovered := func(dir, eco string) bool {
+		if covered[group{dir, eco}] {
+			return true
 		}
-		return spec
-	}
-	if i := strings.Index(spec, "@"); i >= 0 {
-		return spec[:i]
-	}
-	return spec
-}
-
-func parsePoetry(f Manifest) []Package {
-	var raw struct {
-		Package []struct {
-			Name    string `toml:"name"`
-			Version string `toml:"version"`
-		} `toml:"package"`
-	}
-	// poetry.lock is TOML; parse the simple repeated tables without a TOML dependency.
-	_ = raw
-	var out []Package
-	var name, ver string
-	flush := func() {
-		if name != "" && ver != "" {
-			out = append(out, Package{Name: name, Version: ver, Ecosystem: "PyPI", File: f.Rel})
-		}
-		name, ver = "", ""
-	}
-	for _, line := range f.Lines {
-		trim := strings.TrimSpace(line)
-		if trim == "[[package]]" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(trim, "name = ") {
-			name = strings.Trim(strings.TrimPrefix(trim, "name = "), `"`)
-		}
-		if strings.HasPrefix(trim, "version = ") {
-			ver = strings.Trim(strings.TrimPrefix(trim, "version = "), `"`)
-		}
-	}
-	flush()
-	return out
-}
-
-func stripJSONC(s string) string {
-	var b strings.Builder
-	inStr := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inStr {
-			b.WriteByte(c)
-			if c == '\\' && i+1 < len(s) {
-				i++
-				b.WriteByte(s[i])
+		for d := dir; d != "." && d != "/"; {
+			d = path.Dir(d)
+			if !covered[group{d, eco}] {
 				continue
 			}
-			if c == '"' {
-				inStr = false
+			if eco == "npm" && isNPMWorkspaceRoot(proj, d) {
+				return true
 			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			b.WriteByte(c)
-			continue
-		}
-		if c == '/' && i+1 < len(s) && s[i+1] == '/' {
-			for i < len(s) && s[i] != '\n' {
-				i++
+			if eco == "PyPI" {
+				slash := "/" + dir + "/"
+				if strings.Contains(slash, "/examples/") || strings.Contains(slash, "/docs/") {
+					return true
+				}
+				if m, ok := proj.get(d, "pyproject.toml"); ok && strings.Contains(string(m.Content), "[tool.uv.workspace]") {
+					return true
+				}
 			}
-			if i < len(s) {
-				b.WriteByte('\n')
-			}
-			continue
 		}
-		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
-			i += 2
-			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
-				i++
-			}
-			i++
-			continue
-		}
-		b.WriteByte(c)
+		return false
 	}
-	// trailing commas
-	out := b.String()
-	out = regexp.MustCompile(`,(\s*[}\]])`).ReplaceAllString(out, "$1")
+	for _, rel := range rels {
+		f := proj[rel]
+		dir := dirOf(rel)
+		var pkgs []Package
+		switch path.Base(rel) {
+		case "package.json":
+			if isCovered(dir, "npm") {
+				continue
+			}
+			pkgs = parsePackageJSON(f)
+			for i := range pkgs {
+				pkgs[i].Unresolved = true
+			}
+		case "requirements.txt":
+			if isCovered(dir, "PyPI") {
+				continue
+			}
+			pkgs = parseRequirementsTree(proj, rel, map[string]bool{})
+		default:
+			continue
+		}
+		for i := range pkgs {
+			pkgs[i].LockDir = dir
+			pkgs[i].Direct = true
+		}
+		inv.Packages = append(inv.Packages, pkgs...)
+	}
+	SortPackages(inv.Packages)
+	SortPackages(inv.Locked)
+	return inv
+}
+
+// SortPackages orders packages deterministically.
+func SortPackages(p []Package) {
+	sort.SliceStable(p, func(i, j int) bool {
+		a, b := p[i], p[j]
+		if a.LockDir != b.LockDir {
+			return a.LockDir < b.LockDir
+		}
+		if a.Ecosystem != b.Ecosystem {
+			return a.Ecosystem < b.Ecosystem
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		if a.Version != b.Version {
+			return a.Version < b.Version
+		}
+		if a.Lockfile != b.Lockfile {
+			return a.Lockfile < b.Lockfile
+		}
+		return a.InstallName < b.InstallName
+	})
+}
+
+var platformPrefixes = []string{"@rolldown/binding-", "@esbuild/", "@rollup/rollup-", "@img/sharp-", "@next/swc-", "@swc/core-", "lightningcss-", "@tailwindcss/oxide-", "@parcel/watcher-", "@oxc-", "@unrs/resolver-binding-", "@napi-rs/"}
+
+func isPlatformName(name string) bool {
+	for _, p := range platformPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func compareLocks(a, b []Package) (Drift, bool) {
+	type info struct {
+		versions               map[string]bool
+		direct, optional, plat bool
+		dev                    bool
+	}
+	index := func(ps []Package) map[string]*info {
+		m := map[string]*info{}
+		for _, p := range ps {
+			in := m[p.Name]
+			if in == nil {
+				in = &info{versions: map[string]bool{}, dev: true}
+				m[p.Name] = in
+			}
+			in.versions[p.Version] = true
+			in.direct = in.direct || p.Direct
+			in.optional = in.optional || p.Optional
+			in.plat = in.plat || p.Platform || isPlatformName(p.Name)
+			in.dev = in.dev && p.Dev
+		}
+		return m
+	}
+	ia, ib := index(a), index(b)
+	var names []string
+	for n := range ia {
+		if ib[n] != nil {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	var d Drift
+	for _, n := range names {
+		va, vb := sortedKeys(ia[n].versions), sortedKeys(ib[n].versions)
+		if strings.Join(va, ",") == strings.Join(vb, ",") {
+			continue
+		}
+		if ia[n].plat || ib[n].plat {
+			d.PlatformOnly++
+			continue
+		}
+		d.Items = append(d.Items, DriftItem{Name: n, VersionsA: va, VersionsB: vb,
+			Direct: ia[n].direct || ib[n].direct, Optional: ia[n].optional || ib[n].optional, Dev: ia[n].dev && ib[n].dev})
+	}
+	return d, len(d.Items) > 0
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
 	return out
+}
+
+type packageJSON struct {
+	PackageManager       string            `json:"packageManager"`
+	Dependencies         map[string]string `json:"dependencies"`
+	DevDependencies      map[string]string `json:"devDependencies"`
+	OptionalDependencies map[string]string `json:"optionalDependencies"`
+	PeerDependencies     map[string]string `json:"peerDependencies"`
+	Workspaces           json.RawMessage   `json:"workspaces"`
+}
+
+func readPackageJSON(proj project, dir string) (packageJSON, bool) {
+	var raw packageJSON
+	m, ok := proj.get(dir, "package.json")
+	if !ok || json.Unmarshal(m.Content, &raw) != nil {
+		return raw, false
+	}
+	return raw, true
+}
+
+func packageManager(proj project, dir string) string {
+	raw, _ := readPackageJSON(proj, dir)
+	name, _, _ := strings.Cut(raw.PackageManager, "@")
+	switch name {
+	case "npm":
+		return "package-lock"
+	case "pnpm", "yarn", "bun":
+		return name
+	}
+	return ""
+}
+
+func isNPMWorkspaceRoot(proj project, dir string) bool {
+	if _, ok := proj.get(dir, "pnpm-workspace.yaml"); ok {
+		return true
+	}
+	raw, ok := readPackageJSON(proj, dir)
+	return ok && len(raw.Workspaces) > 0
+}
+
+// manifestRoots returns the declared prod and dev dependency specs (name to range)
+// of a project directory and its workspace members.
+func manifestRoots(proj project, dir string) (prod, dev [][2]string) {
+	dirs := []string{dir}
+	if isNPMWorkspaceRoot(proj, dir) {
+		for _, rel := range sortedKeys(proj) {
+			d := dirOf(rel)
+			if path.Base(rel) == "package.json" && d != dir && (dir == "." || strings.HasPrefix(d, dir+"/")) {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	for _, d := range dirs {
+		raw, ok := readPackageJSON(proj, d)
+		if !ok {
+			continue
+		}
+		for _, m := range []map[string]string{raw.Dependencies, raw.OptionalDependencies, raw.PeerDependencies} {
+			for _, n := range sortedKeys(m) {
+				prod = append(prod, [2]string{n, m[n]})
+			}
+		}
+		for _, n := range sortedKeys(raw.DevDependencies) {
+			dev = append(dev, [2]string{n, raw.DevDependencies[n]})
+		}
+	}
+	return prod, dev
+}
+
+func parseLock(proj project, rel string) []Package {
+	f := proj[rel]
+	dir := dirOf(rel)
+	switch path.Base(rel) {
+	case "package-lock.json", "npm-shrinkwrap.json":
+		return parsePackageLock(f)
+	case "bun.lock":
+		return parseBunLock(f)
+	case "pnpm-lock.yaml":
+		return parsePNPM(f)
+	case "yarn.lock":
+		prod, dev := manifestRoots(proj, dir)
+		return parseYarn(f, prod, dev)
+	case "uv.lock":
+		return parseUVLock(f)
+	case "poetry.lock":
+		m, _ := proj.get(dir, "pyproject.toml")
+		return parsePoetry(f, m)
+	case "Pipfile.lock":
+		return parsePipfileLock(f)
+	case "Cargo.lock":
+		m, _ := proj.get(dir, "Cargo.toml")
+		return parseCargoLock(f, m)
+	case "Gemfile.lock":
+		m, _ := proj.get(dir, "Gemfile")
+		return parseGemfileLock(f, m)
+	case "go.mod":
+		return parseGoMod(f)
+	case "go.sum":
+		return parseGoSum(f)
+	}
+	return nil
 }

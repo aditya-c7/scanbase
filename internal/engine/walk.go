@@ -2,29 +2,41 @@ package engine
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-const maxFileSize = 1 << 20 // 1 MiB
+const (
+	maxFileSize     = 5 << 20  // 5 MiB for source files
+	maxManifestSize = 32 << 20 // 32 MiB for lockfiles
+)
+
+// SkippedFile records a file that was not scanned and why.
+type SkippedFile struct {
+	Path   string `json:"path"`
+	Size   int64  `json:"size"`
+	Reason string `json:"reason"`
+}
 
 var defaultSkipDirs = map[string]bool{
-	".git":         true,
-	"vendor":       true,
-	"node_modules": true,
-	"dist":         true,
-	"build":        true,
-	"bin":          true,
-	".idea":        true,
-	".vscode":      true,
-	"__pycache__":  true,
-	".venv":        true,
-	"venv":         true,
-	"testdata":     true,
-	".next":        true,
-	"coverage":     true,
-	"target":       true,
+	".git":             true,
+	"vendor":           true,
+	"node_modules":     true,
+	"dist":             true,
+	"build":            true,
+	"bin":              true,
+	".idea":            true,
+	".vscode":          true,
+	"__pycache__":      true,
+	".venv":            true,
+	"venv":             true,
+	"testdata":         true,
+	".scanbase-backup": true,
+	".next":            true,
+	"coverage":         true,
+	"target":           true,
 }
 
 // File is a scanned source file.
@@ -40,6 +52,8 @@ type WalkOptions struct {
 	Root             string
 	SkipDemo         bool
 	RespectGitignore bool
+	Workers          int
+	OnSkip           func(SkippedFile) // called in path order
 }
 
 type gitignore struct {
@@ -127,8 +141,13 @@ func Walk(opts WalkOptions) ([]File, error) {
 		}
 	}
 
-	var files []File
+	var paths []string
 	add := func(path string) error {
+		paths = append(paths, path)
+		return nil
+	}
+
+	load := func(path string) (*File, *SkippedFile) {
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			rel = path
@@ -136,35 +155,50 @@ func Walk(opts WalkOptions) ([]File, error) {
 		if !info.IsDir() {
 			rel = filepath.Base(path)
 		}
+		rel = filepath.ToSlash(rel)
 		limit := int64(maxFileSize)
 		switch filepath.Base(path) {
-		case "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "poetry.lock", "go.sum":
-			limit = 16 << 20
+		case "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "poetry.lock", "go.sum", "uv.lock", "Pipfile.lock", "Cargo.lock", "Gemfile.lock":
+			limit = maxManifestSize
 		}
 		data, err := ReadFileLimited(path, limit)
 		if err != nil {
+			skip := &SkippedFile{Path: rel, Reason: "unreadable"}
 			if IsTooLarge(err) {
-				return nil
+				skip.Reason = fmt.Sprintf("larger than %d MiB", limit>>20)
+				if st, serr := os.Stat(path); serr == nil {
+					skip.Size = st.Size()
+				}
 			}
-			return nil // skip unreadable
+			return nil, skip
 		}
 		if IsBinary(data) {
-			return nil
+			return nil, nil
 		}
-		files = append(files, File{
-			Path:    path,
-			Rel:     filepath.ToSlash(rel),
-			Content: data,
-			Lines:   Lines(data),
-		})
-		return nil
+		return &File{Path: path, Rel: rel, Content: data, Lines: Lines(data)}, nil
+	}
+
+	readAll := func() []File {
+		loaded := make([]*File, len(paths))
+		skipped := make([]*SkippedFile, len(paths))
+		parallel(len(paths), opts.Workers, func(i int) { loaded[i], skipped[i] = load(paths[i]) })
+		files := make([]File, 0, len(paths))
+		for i := range paths {
+			if loaded[i] != nil {
+				files = append(files, *loaded[i])
+			}
+			if skipped[i] != nil && opts.OnSkip != nil {
+				opts.OnSkip(*skipped[i])
+			}
+		}
+		return files
 	}
 
 	if !info.IsDir() {
 		if err := add(root); err != nil {
 			return nil, err
 		}
-		return files, nil
+		return readAll(), nil
 	}
 
 	err = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -191,9 +225,20 @@ func Walk(opts WalkOptions) ([]File, error) {
 		if opts.RespectGitignore && gi.ignored(relSlash, false) {
 			return nil
 		}
+		if !d.Type().IsRegular() && d.Type()&os.ModeSymlink == 0 {
+			return nil // never block on pipes or devices
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if st, err := os.Stat(path); err != nil || !st.Mode().IsRegular() {
+				return nil
+			}
+		}
 		return add(path)
 	})
-	return files, err
+	if err != nil {
+		return nil, err
+	}
+	return readAll(), nil
 }
 
 // ShouldScanDemo reports whether root itself is the demo tree.

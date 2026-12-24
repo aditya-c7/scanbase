@@ -8,7 +8,8 @@ import (
 
 func TestKnownSecrets(t *testing.T) {
 	aws := "AKIA" + "QWERTYUIOPASDFGH"
-	gh := "ghp_" + "abcdefghijklmnopqrstuvwxyz1234567890"
+	body := "abcdefghijklmnopqrstuvwxyz1234"
+	gh := "ghp_" + body + Checksum(body)
 	st := "sk_live_" + "51H8realishStripeKeyValue99"
 	src := []byte("key = " + aws + "\ngh = " + gh + "\nst = " + st + "\n")
 	fs := ScanFile("cfg.env", src)

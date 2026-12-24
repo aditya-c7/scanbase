@@ -25,10 +25,14 @@ func TestDemoCatchesToxicCombos(t *testing.T) {
 			t.Fatalf("finding missing evidence: %#v", f)
 		}
 	}
-	for _, id := range []string{"js.child-process", "js.eval", "secret.aws-akia", "combo.exposed-secret", "combo.unauth-injection", "combo.install-unpinned", "combo.weak-jwt-auth"} {
+	for _, id := range []string{"js.child-process", "js.eval", "secret.aws-akia", "combo.unauth-injection", "combo.install-unpinned", "combo.weak-jwt-auth"} {
 		if !got[id] {
 			t.Errorf("demo missing %s", id)
 		}
+	}
+	// A secret that merely sits in a repo with a listening app is not an attack path.
+	if got["combo.public-secret"] {
+		t.Error("demo must not report combo.public-secret without an exposure path")
 	}
 }
 

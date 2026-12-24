@@ -27,6 +27,7 @@ type funcSummary struct {
 
 type pkgContext struct {
 	summaries map[string]*funcSummary
+	clients   map[string]bool
 }
 
 type SourceFile struct {
@@ -47,9 +48,13 @@ func AnalyzePackage(files []SourceFile, opts Options) []finding.Finding {
 			_ = err
 			continue
 		}
+		canonicalizeImports(f)
 		parsed = append(parsed, parsedFile{path: sf.Path, src: sf.Src, file: f, fset: fset})
 	}
-	pkg := &pkgContext{summaries: map[string]*funcSummary{}}
+	pkg := &pkgContext{summaries: map[string]*funcSummary{}, clients: map[string]bool{}}
+	for _, pf := range parsed {
+		collectClients(pf.file, pkg.clients)
+	}
 	funcs := collectFuncs(parsed)
 
 	// Fixed-point summaries so helpers can call helpers.
@@ -286,6 +291,8 @@ func (a *analyzer) checkHelperSink(call *ast.CallExpr, env *taintEnv) {
 			trace = append(trace, a.step(call.Pos(), finding.TracePropagation, "argument passed to "+sum.name))
 			trace = append(trace, hf.Trace...)
 			f.Trace = dedupTrace(trace)
+			f.Flow = flowFor(f.Trace)
+			f.Flow.CrossFunction = true
 			// Keep the sink location as the finding site (inside the helper).
 			a.add(f)
 		}

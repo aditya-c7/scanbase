@@ -8,8 +8,12 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 
+	"github.com/aditya-c7/scanbase/internal/codeframe"
 	"github.com/aditya-c7/scanbase/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/fix"
 	"github.com/aditya-c7/scanbase/internal/report"
 )
 
@@ -39,11 +43,19 @@ type Model struct {
 	toast     string
 	vp        viewport.Model
 	ready     bool
+	res       engine.ScanResult
+	tier      finding.Tier
+	preview   *fix.Plan
 }
 
 // New builds a TUI model.
 func New(root string, findings []engine.Finding) Model {
-	m := Model{root: root, all: findings, width: 100, height: 30}
+	return NewResult(engine.ScanResult{Root: root, Findings: findings})
+}
+
+// NewResult builds a TUI model that keeps the whole scan result for export.
+func NewResult(res engine.ScanResult) Model {
+	m := Model{root: res.Root, res: res, all: res.Findings, width: 100, height: 30}
 	m.applyFilter()
 	return m
 }
@@ -60,6 +72,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.refreshDetail()
 		return m, nil
 	case tea.KeyMsg:
+		if m.preview != nil {
+			if msg.String() == "y" {
+				m.applyPreview()
+			} else {
+				m.toast = "fix not applied"
+			}
+			m.preview = nil
+			m.refreshDetail()
+			return m, nil
+		}
 		if m.help {
 			m.help = false
 			return m, nil
@@ -137,7 +159,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.search = ""
 			m.category = ""
 			m.sevMin = ""
+			m.tier = ""
 			m.applyFilter()
+		case "t":
+			next := map[finding.Tier]finding.Tier{"": finding.TierConfirmed, finding.TierConfirmed: finding.TierLikely, finding.TierLikely: finding.TierReview}
+			m.tier = next[m.tier]
+			m.applyFilter()
+		case "p":
+			m.previewFix()
+		case "J", "pgdown":
+			m.vp.LineDown(5)
+		case "K", "pgup":
+			m.vp.LineUp(5)
 		}
 	}
 	return m, nil
@@ -164,6 +197,9 @@ func (m *Model) applyFilter() {
 			continue
 		}
 		if m.category != "" && f.Category != m.category {
+			continue
+		}
+		if m.tier != "" && f.Tier != m.tier {
 			continue
 		}
 		if q != "" {
@@ -194,22 +230,64 @@ func (m *Model) refreshDetail() {
 		m.vp.SetContent("no finding selected")
 		return
 	}
-	m.vp.SetContent(renderDetail(*f, m.root))
+	m.vp.SetContent(m.renderDetail(*f))
+	m.vp.GotoTop()
+}
+
+func (m Model) renderDetail(f engine.Finding) string {
+	src := codeframe.NewFiles(m.res.Root, m.res.Sources, m.all)
+	return codeframe.Render(f, src, codeframe.Options{Color: os.Getenv("NO_COLOR") == "", Width: max(40, m.vp.Width)})
+}
+
+func (m *Model) previewFix() {
+	f := m.selected()
+	if f == nil {
+		return
+	}
+	if m.res.Diff != nil && m.res.Diff.Staged {
+		m.toast = "staged scans read the index; fix from a normal scan"
+		return
+	}
+	plan, err := fix.Build(m.root, []engine.Finding{*f}, fix.Options{Files: []string{f.File}, Fingerprint: f.Fingerprint})
+	if err != nil {
+		m.toast = err.Error()
+		return
+	}
+	m.vp.SetContent(plan.Render(1))
+	m.vp.GotoTop()
+	if plan.Patches() > 0 {
+		m.preview = plan
+		m.toast = "press y to apply this safe fix, any other key to cancel"
+		return
+	}
+	m.toast = "no safe automatic fix for this finding"
+}
+
+func (m *Model) applyPreview() {
+	done, skipped, err := m.preview.Apply(m.root, true)
+	switch {
+	case err != nil:
+		m.toast = err.Error()
+	case len(done) == 0:
+		m.toast = "not applied: " + strings.Join(skipped, "; ")
+	default:
+		m.toast = "applied to " + strings.Join(done, ", ") + " (rescan to verify)"
+	}
 }
 
 func (m *Model) export(format string) {
 	name := "scanbase-report." + format
-	if format == "sarif" {
-		name = "scanbase-report.sarif"
-	}
 	f, err := os.Create(name)
 	if err != nil {
 		m.toast = err.Error()
 		return
 	}
-	defer f.Close()
-	res := engine.ScanResult{Root: m.root, Findings: m.filtered}
-	if err := report.Write(f, format, res, false); err != nil {
+	// The export is the whole scan, not the filtered view, so it matches the CLI.
+	err = report.Write(f, format, m.res, false)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		m.toast = err.Error()
 		return
 	}
@@ -220,7 +298,7 @@ func (m Model) View() string {
 	if m.help {
 		return helpView(m.width, m.height)
 	}
-	header := headerStyle.Render(fmt.Sprintf(" scanbase  %s  risk %d/100  %d findings ", m.root, engine.RiskScore(m.all), len(m.filtered)))
+	header := headerStyle.Render(fmt.Sprintf(" scanbase  %s  risk %d/100  %d findings ", m.root, engine.RiskScore(engine.GradeFindings(m.all)), len(m.filtered)))
 	counts := engine.Counts(m.filtered)
 	sum := fmt.Sprintf(" CRIT %d   HIGH %d   MED %d   LOW %d    filter sev>=%s  cat=%s  /%s",
 		counts[engine.SeverityCritical], counts[engine.SeverityHigh], counts[engine.SeverityMedium], counts[engine.SeverityLow],
@@ -236,7 +314,7 @@ func (m Model) View() string {
 	list := m.renderList(leftW, m.height-7)
 	detail := detailStyle.Width(rightW).Height(m.height - 7).Render(m.vp.View())
 	body := lipgloss.JoinHorizontal(lipgloss.Top, list, detail)
-	footer := footerStyle.Render(" j/k move  / search  1-5 severity  c category  tab pane  e SARIF  E JSON  ? help  q quit ")
+	footer := footerStyle.Render(" j/k move  / search  1-5 severity  t tier  c category  p fix  J/K scroll  e SARIF  E JSON  ? help  q quit ")
 	if m.toast != "" {
 		footer = toastStyle.Render(" " + m.toast + " ")
 	}
@@ -277,74 +355,6 @@ func (m Model) renderList(width, height int) string {
 	return listStyle.Width(width).Height(height).Render(b.String())
 }
 
-func renderDetail(f engine.Finding, root string) string {
-	var b strings.Builder
-	b.WriteString(titleStyle.Render(f.Title) + "\n")
-	b.WriteString(fmt.Sprintf("%s  %s  conf=%s\n", strings.ToUpper(string(f.Severity)), f.RuleID, f.Confidence))
-	b.WriteString(fmt.Sprintf("%s:%d\n", f.File, f.Line))
-	if f.CWE != "" || f.OWASP != "" {
-		b.WriteString(metaStyle.Render(strings.TrimSpace(f.CWE+"  "+f.OWASP)) + "\n")
-	}
-	b.WriteString("\n" + f.Description + "\n\n")
-	b.WriteString(sectionStyle.Render("source") + "\n")
-	b.WriteString(highlightSource(f, root) + "\n")
-	if len(f.Trace) > 0 {
-		b.WriteString(sectionStyle.Render("taint trace") + "\n")
-		for i, st := range f.Trace {
-			arrow := "→"
-			if i == 0 {
-				arrow = " "
-			}
-			b.WriteString(fmt.Sprintf(" %s [%s] %s:%d  %s\n", arrow, st.Kind, st.File, st.Line, st.Message))
-			if st.Code != "" {
-				b.WriteString("      " + dimStyle.Render(st.Code) + "\n")
-			}
-		}
-		b.WriteString("\n")
-	}
-	if f.Remediation != "" {
-		b.WriteString(sectionStyle.Render("fix") + "\n")
-		b.WriteString(f.Remediation + "\n")
-	}
-	if f.FixSnippet != "" {
-		b.WriteString("\n" + fixStyle.Render(f.FixSnippet) + "\n")
-	}
-	return b.String()
-}
-
-func highlightSource(f engine.Finding, root string) string {
-	path := f.File
-	if root != "" && !strings.HasPrefix(path, "/") {
-		path = root + "/" + f.File
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if f.Snippet != "" {
-			return vulnLineStyle.Render(fmt.Sprintf("%4d | %s", f.Line, f.Snippet))
-		}
-		return dimStyle.Render("(source unavailable)")
-	}
-	lines := engine.Lines(data)
-	start := f.Line - 4
-	if start < 1 {
-		start = 1
-	}
-	end := f.Line + 4
-	if end > len(lines) {
-		end = len(lines)
-	}
-	var b strings.Builder
-	for i := start; i <= end; i++ {
-		text := fmt.Sprintf("%4d | %s", i, lines[i-1])
-		if i == f.Line {
-			b.WriteString(vulnLineStyle.Render(text) + "\n")
-		} else {
-			b.WriteString(dimStyle.Render(text) + "\n")
-		}
-	}
-	return b.String()
-}
-
 func helpView(w, h int) string {
 	s := `
   scanbase tui
@@ -355,6 +365,9 @@ func helpView(w, h int) string {
   1             all severities
   2-5           min severity low..critical
   c             cycle category
+  t             cycle tier
+  p, then y     preview and apply a safe fix
+  J / K         scroll detail
   f             clear filters
   tab           switch pane
   e / E         export SARIF / JSON
@@ -372,25 +385,12 @@ func empty(s, fallback string) string {
 }
 
 func trunc(s string, n int) string {
-	if n < 4 {
-		n = 4
-	}
-	if len(s) <= n {
-		return s
-	}
-	return s[:n-1] + "…"
-}
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return runewidth.Truncate(codeframe.Clean(s), max(4, n), "…")
 }
 
 // Run starts the interactive program.
-func Run(root string, findings []engine.Finding) error {
-	p := tea.NewProgram(New(root, findings), tea.WithAltScreen())
+func Run(res engine.ScanResult) error {
+	p := tea.NewProgram(NewResult(res), tea.WithAltScreen())
 	_, err := p.Run()
 	return err
 }
@@ -401,12 +401,6 @@ var (
 	listStyle     = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("238"))
 	detailStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("238")).Padding(0, 1)
 	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("81")).Bold(true)
-	titleStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81"))
-	sectionStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	metaStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("141"))
-	dimStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	vulnLineStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("203")).Bold(true)
-	fixStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	footerStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	toastStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("114"))
 	helpStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2).BorderForeground(lipgloss.Color("81"))

@@ -14,9 +14,19 @@ type Command struct {
 // Commands is the slash-command catalog used by autocomplete.
 var Commands = []string{
 	"/scan", "/rescan", "/diff", "/baseline",
-	"/filter", "/explain", "/fix", "/suppress",
+	"/list", "/filter", "/explain", "/fix", "/suppress",
 	"/show", "/surface", "/supply", "/deps", "/combos", "/secrets",
-	"/report", "/help", "/quit",
+	"/export", "/report", "/help", "/quit",
+}
+
+var descriptions = map[string]string{
+	"/scan": "[path] scan a path", "/rescan": "scan again", "/diff": "[ref|--staged|off] only new findings",
+	"/baseline": "create|compare|off", "/list": "list findings", "/filter": "[text] narrow the list",
+	"/explain": "<n|rule> code frame, why and fix", "/fix": "[n] preview, apply [n] to write safe fixes",
+	"/suppress": "<n> <reason> add an ignore comment", "/show": "review|suppressed|all|default",
+	"/surface": "entry points", "/supply": "supply-chain findings", "/deps": "dependency findings",
+	"/combos": "toxic combinations", "/secrets": "secret findings", "/export": "<text|json|sarif|md|html> [path]",
+	"/report": "same as /export", "/help": "commands", "/quit": "leave",
 }
 
 // Parse parses a slash command line.

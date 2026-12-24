@@ -15,10 +15,10 @@ func Analyze(path string, src []byte) []finding.Finding {
 	ext := strings.ToLower(filepath.Ext(path))
 	lines := finding.Lines(src)
 	switch {
-	case ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" || ext == ".ts" || ext == ".tsx":
-		return filter(scanJS(path, src, lines), lines)
+	case ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" || ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts":
+		return filter(analyzeJS(path, ext, src, lines), lines)
 	case ext == ".py":
-		return filter(scanPython(path, src, lines), lines)
+		return filter(analyzePython(path, src, lines), lines)
 	case base == "Dockerfile" || strings.HasPrefix(base, "Dockerfile.") || strings.HasSuffix(strings.ToLower(base), ".dockerfile"):
 		return filter(scanDocker(path, lines), lines)
 	case ext == ".yml" || ext == ".yaml":

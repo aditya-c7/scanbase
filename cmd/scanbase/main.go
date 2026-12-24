@@ -1,9 +1,14 @@
+// Command scanbase is a static bug and vulnerability hunter.
 package main
 
 import (
+	"bytes"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aditya-c7/scanbase/internal/demo"
@@ -11,6 +16,19 @@ import (
 	"github.com/aditya-c7/scanbase/internal/report"
 	"github.com/aditya-c7/scanbase/internal/shell"
 	"github.com/aditya-c7/scanbase/internal/tui"
+)
+
+// Exit codes.
+const (
+	exitOK     = 0
+	exitPolicy = 1
+	exitUsage  = 2
+	exitScan   = 3
+)
+
+var (
+	stdout io.Writer = os.Stdout
+	stderr io.Writer = os.Stderr
 )
 
 func main() {
@@ -33,22 +51,79 @@ func run(args []string) int {
 		return cmdShell(args[1:])
 	case "demo":
 		return cmdDemo(args[1:])
+	case "sbom":
+		return cmdSBOM(args[1:])
+	case "fix":
+		return cmdFix(args[1:])
+	case "baseline":
+		return cmdBaseline(args[1:])
+	case "init":
+		return cmdInit(args[1:])
+	case "explain":
+		return cmdExplain(args[1:])
 	case "version", "--version", "-v":
-		fmt.Println("scanbase", report.Version)
-		return 0
+		fmt.Fprintln(stdout, "scanbase", report.Version)
+		return exitOK
 	case "help", "-h", "--help":
 		printUsage()
-		return 0
+		return exitOK
 	default:
-		if !strings.HasPrefix(args[0], "-") {
-			if stdinTTY() && isTTY() && len(args) == 1 {
+		if !strings.HasPrefix(args[0], "-") && stdinTTY() && isTTY() && len(args) == 1 {
+			if _, err := os.Stat(args[0]); err == nil {
 				return cmdShell(args)
 			}
-			return cmdScan(args, false)
 		}
-		printUsage()
-		return 2
+		if !strings.HasPrefix(args[0], "-") {
+			if _, err := os.Stat(args[0]); err != nil {
+				fmt.Fprintf(stderr, "unknown command or path %q\n", args[0])
+				return exitUsage
+			}
+		}
+		return cmdScan(args, false)
 	}
+}
+
+// parse accepts flags before or after positional arguments and returns the positionals.
+func parse(fs *flag.FlagSet, args []string) ([]string, int, bool) {
+	fs.SetOutput(stderr)
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, exitOK, false
+			}
+			return nil, exitUsage, false
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return pos, exitOK, true
+		}
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
+			return append(pos, rest...), exitOK, true
+		}
+		pos = append(pos, rest[0])
+		args = rest[1:]
+	}
+}
+
+func rootOf(pos []string) (string, int, bool) {
+	switch len(pos) {
+	case 0:
+		return ".", exitOK, true
+	case 1:
+		return pos[0], exitOK, true
+	}
+	fmt.Fprintf(stderr, "expected one path, got %q\n", pos)
+	return "", exitUsage, false
+}
+
+// fail prints err and maps it to an exit code.
+func fail(prefix string, err error) int {
+	fmt.Fprintf(stderr, "%s: %v\n", prefix, err)
+	if errors.Is(err, engine.ErrConfig) {
+		return exitUsage
+	}
+	return exitScan
 }
 
 func cmdShell(args []string) int {
@@ -56,128 +131,210 @@ func cmdShell(args []string) int {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		root = args[0]
 	}
-	if err := shell.Run(root); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+	if _, err := engine.LoadConfig(root); err != nil {
+		return fail("shell", err)
 	}
-	return 0
+	if err := shell.Run(root); err != nil {
+		return fail("shell", err)
+	}
+	return exitOK
+}
+
+// colorEnabled resolves --color against NO_COLOR, FORCE_COLOR and the terminal.
+func colorEnabled(mode string, toFile bool) bool {
+	switch mode {
+	case "always":
+		return true
+	case "never":
+		return false
+	}
+	if os.Getenv("NO_COLOR") != "" || toFile {
+		return false
+	}
+	if v := os.Getenv("FORCE_COLOR") + os.Getenv("CLICOLOR_FORCE"); v != "" && v != "0" {
+		return true
+	}
+	return isTTY()
+}
+
+func loadConfig(root string) (engine.Config, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return engine.Config{}, err
+	}
+	return engine.LoadConfig(abs)
 }
 
 func cmdScan(args []string, interactive bool) int {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	format := fs.String("format", "text", "output format: text|json|sarif|md|html")
+	format := fs.String("format", "text", "output format: text|json|sarif|md|html|github")
+	var output string
+	fs.StringVar(&output, "output", "", "write the report to this file")
+	fs.StringVar(&output, "o", "", "shorthand for --output")
 	severity := fs.String("severity", "", "minimum severity: low|medium|high|critical")
-	failOn := fs.String("fail-on", "", "exit 1 if any finding is at or above this severity")
-	diff := fs.String("diff", "", "only report findings on lines changed vs git ref")
+	failOn := fs.String("fail-on", "", "exit 1 if a confirmed finding is at or above this severity")
+	maxFindings := fs.Int("max-findings", -1, "exit 1 if confirmed and likely findings exceed N")
+	diff := fs.String("diff", "", "only report findings introduced since merge-base with this ref")
+	staged := fs.Bool("staged", false, "only report findings introduced by staged changes")
 	history := fs.Bool("git-history", false, "scan recent git history for secrets")
 	historyDepth := fs.Int("git-history-depth", 200, "git history commits to scan; 0 means full history")
 	osvFlag := fs.Bool("osv", false, "query OSV.dev for vulnerable dependencies")
 	baseline := fs.String("baseline", "", "ignore findings present in this baseline file")
 	saveBaseline := fs.String("save-baseline", "", "write current finding fingerprints to this file")
-	noColor := fs.Bool("no-color", false, "disable ANSI colors")
+	showReview := fs.Bool("show-review", false, "show review-tier findings in text output")
+	verbose := fs.Bool("verbose", false, "print a code frame for every repeat of a rule")
+	color := fs.String("color", "auto", "auto|always|never")
+	noColor := fs.Bool("no-color", false, "same as --color never")
 	showSuppressed := fs.Bool("show-suppressed", false, "include inline-suppressed findings")
 	includeUnreach := fs.Bool("include-unreachable", false, "let unreachable findings trigger --fail-on")
-	if err := fs.Parse(reorderFlags(args)); err != nil {
-		return 2
+	verifyFlag := fs.Bool("verify-secrets", false, "send found credentials to their provider to check if they are live (read-only)")
+	offline := fs.Bool("offline", false, "no network: use cached advisory data only")
+	pos, code, ok := parse(fs, args)
+	if !ok {
+		return code
 	}
-	root := "."
-	if fs.NArg() > 0 {
-		root = fs.Arg(0)
+	root, code, ok := rootOf(pos)
+	if !ok {
+		return code
+	}
+	usage := func(format string, a ...any) int {
+		fmt.Fprintf(stderr, format+"\n", a...)
+		return exitUsage
+	}
+	if !report.ValidFormat(*format) {
+		return usage("unknown --format %q", *format)
+	}
+	if *color != "auto" && *color != "always" && *color != "never" {
+		return usage("--color must be auto, always or never")
+	}
+	if *staged && *diff != "" {
+		return usage("use either --diff or --staged")
+	}
+	if *noColor {
+		*color = "never"
 	}
 	minSev, err := engine.ParseSeverity(*severity)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return usage("--severity: %v", err)
 	}
 	failSev, err := engine.ParseSeverity(*failOn)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return usage("--fail-on: %v", err)
 	}
-
-	depth := *historyDepth
-	res, err := engine.Scan(engine.ScanOptions{
-		Root:               root,
-		MinSeverity:        minSev,
-		DiffRef:            *diff,
-		GitHistory:         *history,
-		GitHistoryDepth:    depth,
-		OSV:                *osvFlag,
-		Baseline:           *baseline,
-		ShowSuppressed:     *showSuppressed,
-		IncludeUnreachable: *includeUnreach,
-	})
+	cfg, err := loadConfig(root)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "scan:", err)
-		return 2
+		return fail("scan", err)
+	}
+	if failSev == "" {
+		failSev, _ = engine.ParseSeverity(cfg.FailOn)
+	}
+	if *maxFindings < 0 && cfg.MaxFindings > 0 {
+		*maxFindings = cfg.MaxFindings
 	}
 
+	opts := engine.ScanOptions{
+		Root: root, MinSeverity: minSev, DiffRef: *diff, Staged: *staged,
+		GitHistory: *history, GitHistoryDepth: *historyDepth, OSV: *osvFlag, Baseline: *baseline,
+		ShowSuppressed: *showSuppressed, IncludeUnreachable: *includeUnreach, Config: &cfg,
+		VerifySecrets: *verifyFlag, Offline: *offline,
+	}
+	if *verifyFlag && !*offline {
+		fmt.Fprintln(stderr, "note: --verify-secrets sends candidate credentials to their own providers")
+	}
+	cfg.Apply(&opts)
+	if *saveBaseline != "" {
+		opts.Baseline = *baseline // a new baseline must not be filtered by the old one
+	}
+	res, err := engine.Scan(opts)
+	if err != nil {
+		return fail("scan", err)
+	}
 	if *saveBaseline != "" {
 		if err := engine.SaveBaseline(*saveBaseline, res.Findings); err != nil {
-			fmt.Fprintln(os.Stderr, "save-baseline:", err)
-			return 2
+			return fail("save-baseline", err)
 		}
 	}
 
-	if interactive {
-		if err := tui.Run(res.Root, res.Findings); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 2
+	switch {
+	case interactive:
+		if err := tui.Run(res); err != nil {
+			return fail("tui", err)
 		}
-	} else {
-		color := !*noColor && isTTY() && os.Getenv("NO_COLOR") == ""
-		if err := report.Write(os.Stdout, *format, res, color); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 2
+	default:
+		ro := report.Options{Color: colorEnabled(*color, output != ""), ShowReview: *showReview || cfg.ShowReview, Verbose: *verbose}
+		var buf bytes.Buffer
+		if err := report.WriteOptions(&buf, *format, res, ro); err != nil {
+			return fail("report", err)
+		}
+		if output == "" {
+			if _, err := stdout.Write(buf.Bytes()); err != nil {
+				return fail("report", err)
+			}
+		} else {
+			if err := os.WriteFile(output, buf.Bytes(), 0o644); err != nil {
+				return fail("report", err)
+			}
+			fmt.Fprintf(stderr, "wrote %s  %s\n", output, report.Summary(res))
+			if d := report.DiffLine(res); d != "" {
+				fmt.Fprintln(stderr, d)
+			}
 		}
 	}
 
 	if failSev != "" {
 		for _, f := range engine.FailFindings(res.Findings, *includeUnreach) {
 			if f.Severity.Rank() >= failSev.Rank() {
-				return 1
+				fmt.Fprintf(stderr, "policy failed: findings at or above %s\n", failSev)
+				return exitPolicy
 			}
 		}
 	}
-	return 0
+	if *maxFindings >= 0 {
+		active := 0
+		for _, f := range res.Findings {
+			if f.CountsTowardGrade() {
+				active++
+			}
+		}
+		if active > *maxFindings {
+			fmt.Fprintf(stderr, "policy failed: %d findings, max %d\n", active, *maxFindings)
+			return exitPolicy
+		}
+	}
+	return exitOK
 }
 
 func cmdDemo(args []string) int {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	format := fs.String("format", "text", "output format")
 	interactive := fs.Bool("tui", false, "open the TUI after scanning the demo repo")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if _, code, ok := parse(fs, args); !ok {
+		return code
+	}
+	if !report.ValidFormat(*format) {
+		fmt.Fprintf(stderr, "unknown --format %q\n", *format)
+		return exitUsage
 	}
 	dir, err := demo.Materialize()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return fail("demo", err)
 	}
 	defer os.RemoveAll(dir)
-	fmt.Fprintln(os.Stderr, demo.Banner(dir))
+	fmt.Fprintln(stderr, demo.Banner(dir))
 	res, err := engine.Scan(engine.ScanOptions{Root: dir, GitHistoryDepth: -1})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+		return fail("demo", err)
 	}
 	if *interactive {
-		return exitTUI(res)
+		if err := tui.Run(res); err != nil {
+			return fail("tui", err)
+		}
+		return exitOK
 	}
-	if err := report.Write(os.Stdout, *format, res, isTTY() && os.Getenv("NO_COLOR") == ""); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
+	if err := report.Write(stdout, *format, res, colorEnabled("auto", false)); err != nil {
+		return fail("report", err)
 	}
-	return 0
-}
-
-func exitTUI(res engine.ScanResult) int {
-	if err := tui.Run(res.Root, res.Findings); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 2
-	}
-	return 0
+	return exitOK
 }
 
 func isTTY() bool {
@@ -197,57 +354,51 @@ func stdinTTY() bool {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `scanbase — static bug & vulnerability hunter
+	fmt.Fprint(stderr, `scanbase: static bug and vulnerability hunter
 
 Usage:
-  scanbase                 interactive shell when stdin and stdout are a TTY
+  scanbase                          interactive shell when run in a terminal
   scanbase shell [path]
   scanbase scan [path] [flags]
   scanbase tui  [path] [flags]
-  scanbase demo [--format text|json|sarif|md|html] [--tui]
+  scanbase fix  [path] [flags]      preview safe fixes; --apply writes them
+  scanbase baseline create|compare [path] [--file F]
+  scanbase init [path] [--force] [--with-baseline] [--ci=false]
+  scanbase explain <rule>
+  scanbase demo [--format F] [--tui]
+  scanbase sbom [path] [--output file] [--stable] [--exclude-dev]
   scanbase version
 
 Scan flags:
-  --format text|json|sarif|md|html
+  --format text|json|sarif|md|html|github
+  -o, --output FILE
   --severity low|medium|high|critical
-  --fail-on high
-  --diff <git-ref>
+  --fail-on low|medium|high|critical
+  --max-findings N
+  --diff REF            only findings introduced since merge-base(REF, HEAD)
+  --staged              only findings introduced by staged changes
+  --show-review         include review-tier findings in text output
   --git-history
-  --git-history-depth N
-  --osv
+  --git-history-depth N  commits to scan; 0 means full history
+  --osv                query OSV.dev for vulnerable dependencies
+  --offline            use cached advisory data only
+  --verify-secrets     check found credentials with their provider (read-only)
   --baseline <file>
   --save-baseline <file>
   --show-suppressed
+  --verbose
+  --color auto|always|never
   --include-unreachable
-  --no-color
+
+Fix flags:
+  --apply               write safe fixes (backups in .scanbase-backup/)
+  --unsafe              also preview unsafe fixes (never applied)
+  --rule ID             limit to a rule (repeatable)
+  --finding FP          limit to one fingerprint
+  --diff REF, --staged  only what diff mode reports
+  --no-backup
+  --check               exit 1 if a safe fix is available
+
+Exit codes: 0 pass, 1 policy failed, 2 usage or config error, 3 scan error
 `)
-}
-
-func reorderFlags(args []string) []string {
-	var flags, pos []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			pos = append(pos, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(a, "-") {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") && needsValue(a) {
-				i++
-				flags = append(flags, args[i])
-			}
-			continue
-		}
-		pos = append(pos, a)
-	}
-	return append(flags, pos...)
-}
-
-func needsValue(flag string) bool {
-	switch strings.TrimLeft(flag, "-") {
-	case "format", "severity", "fail-on", "diff", "baseline", "save-baseline", "git-history-depth":
-		return true
-	}
-	return false
 }

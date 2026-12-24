@@ -16,6 +16,8 @@ type taintVal struct {
 	htmlEscaped  bool
 	queryEscaped bool
 	steps        []finding.TraceStep
+	prefix       string
+	lit          *ast.FuncLit
 }
 
 func (t taintVal) neutralized() bool {
@@ -58,14 +60,15 @@ func (e *taintEnv) merge(other *taintEnv) {
 }
 
 type analyzer struct {
-	path     string
-	src      []byte
-	fset     *token.FileSet
-	file     *ast.File
-	findings []finding.Finding
-	pkg      *pkgContext
-	opts     Options
-	retTaint taintVal
+	path         string
+	src          []byte
+	fset         *token.FileSet
+	file         *ast.File
+	findings     []finding.Finding
+	pkg          *pkgContext
+	opts         Options
+	retTaint     taintVal
+	closureDepth int
 }
 
 func (a *analyzer) snippet(line int) string {
@@ -94,6 +97,14 @@ func (a *analyzer) add(f finding.Finding) {
 	if f.Confidence == "" {
 		f.Confidence = finding.ConfidenceHigh
 	}
+	if f.Flow == nil {
+		switch {
+		case len(f.Trace) > 0:
+			f.Flow = flowFor(f.Trace)
+		case provable[f.RuleID]:
+			f.Flow = &finding.FlowEvidence{Analysis: "config", SourceTrust: "constant", ParseOK: true}
+		}
+	}
 	a.findings = append(a.findings, f)
 }
 
@@ -117,6 +128,9 @@ func (a *analyzer) walkBlock(block *ast.BlockStmt, env *taintEnv, fn *ast.FuncDe
 func (a *analyzer) walkStmt(stmt ast.Stmt, env *taintEnv, fn *ast.FuncDecl) {
 	switch s := stmt.(type) {
 	case *ast.AssignStmt:
+		for _, rhs := range s.Rhs {
+			a.applyOutParams(rhs, env)
+		}
 		a.handleAssign(s, env)
 		for _, rhs := range s.Rhs {
 			a.checkExprSinks(rhs, env, fn)
@@ -142,11 +156,13 @@ func (a *analyzer) walkStmt(stmt ast.Stmt, env *taintEnv, fn *ast.FuncDecl) {
 			}
 		}
 	case *ast.ExprStmt:
+		a.applyOutParams(s.X, env)
 		a.checkExprSinks(s.X, env, fn)
 	case *ast.IfStmt:
 		if s.Init != nil {
 			a.walkStmt(s.Init, env, fn)
 		}
+		a.applyOutParams(s.Cond, env)
 		a.markContainment(s.Cond, env)
 		a.checkExprSinks(s.Cond, env, fn)
 		thenEnv := env.clone()
@@ -250,6 +266,8 @@ func (a *analyzer) handleAssign(s *ast.AssignStmt, env *taintEnv) {
 			continue
 		}
 		tv := a.eval(rhs, env)
+		tv.prefix = a.leading(rhs, env)
+		tv.lit, _ = rhs.(*ast.FuncLit)
 		if tv.tainted {
 			tv.steps = append(tv.steps, a.step(lhs.Pos(), finding.TracePropagation, "tainted value assigned to "+name))
 		}
@@ -286,7 +304,7 @@ func (a *analyzer) eval(e ast.Expr, env *taintEnv) taintVal {
 				steps:   []finding.TraceStep{a.step(x.Pos(), finding.TraceSource, "process arguments")},
 			}
 		}
-		if tv, ok := env.vars[identName(x.X)]; ok && tv.tainted {
+		if tv, ok := env.vars[rootIdent(x.X)]; ok && tv.tainted {
 			return tv
 		}
 		return taintVal{}
@@ -341,6 +359,17 @@ func (a *analyzer) eval(e ast.Expr, env *taintEnv) taintVal {
 
 func (a *analyzer) evalCall(call *ast.CallExpr, env *taintEnv) taintVal {
 	recv, name := callParts(call)
+
+	// Closures bound to a local name
+	if recv == "" {
+		if v, ok := env.vars[name]; ok && v.lit != nil {
+			var args []taintVal
+			for _, arg := range call.Args {
+				args = append(args, a.eval(arg, env))
+			}
+			return a.walkClosure(v.lit, args, env, nil)
+		}
+	}
 
 	// Sources
 	if src, ok := a.sourceCall(call, recv, name); ok {
@@ -485,6 +514,10 @@ func (a *analyzer) sourceCall(call *ast.CallExpr, recv, name string) (taintVal, 
 		}
 	}
 
+	if recv == "chi" && name == "URLParam" || recv == "mux" && name == "Vars" {
+		return mark("untrusted route parameter"), true
+	}
+
 	switch name {
 	case "FormValue", "PostFormValue", "PathValue":
 		if isRequestRecv(recv) || recv == "c" || strings.HasSuffix(recv, "Request") {
@@ -536,6 +569,13 @@ func (a *analyzer) markContainment(cond ast.Expr, env *taintEnv) {
 			return true
 		}
 		recv, name := callParts(call)
+		if name == "IsLocal" && recv == "filepath" && len(call.Args) == 1 {
+			if id := identName(call.Args[0]); id != "" {
+				tv := env.vars[id]
+				tv.cleaned, tv.contained = true, true
+				env.vars[id] = tv
+			}
+		}
 		if name == "HasPrefix" || name == "HasSuffix" || (recv == "filepath" && name == "Rel") || name == "Rel" {
 			for _, arg := range call.Args {
 				a.markContainedExpr(arg, env)

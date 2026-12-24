@@ -1,9 +1,11 @@
 package gitdiff
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,32 +17,29 @@ import (
 // ChangedLines maps relative slash paths to added/modified line numbers.
 type ChangedLines map[string]map[int]bool
 
-// Diff returns added/modified lines versus ref.
+// Diff returns added/modified lines since merge-base(ref, HEAD).
 func Diff(root, ref string) (ChangedLines, error) {
-	cmd := exec.Command("git", "-C", root, "diff", "--unified=0", "--no-color", ref)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git diff %s: %v: %s", ref, err, strings.TrimSpace(stderr.String()))
+	c, err := Collect(root, ref, false)
+	if err != nil {
+		return nil, err
 	}
-	return ParseUnified(stdout.String()), nil
+	return c.Lines, nil
 }
 
 // ParseUnified parses a unified diff into added line numbers on the new file.
 func ParseUnified(diff string) ChangedLines {
 	out := ChangedLines{}
 	var file string
-	newLine := 0
+	newLine, oldLeft, newLeft := 0, 0, 0
 	for _, line := range strings.Split(diff, "\n") {
-		if strings.HasPrefix(line, "+++ ") {
-			p := strings.TrimPrefix(line, "+++ ")
-			p = strings.TrimPrefix(p, "b/")
+		inHunk := oldLeft > 0 || newLeft > 0
+		if !inHunk && strings.HasPrefix(line, "+++ ") {
+			p := strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\t")
 			if p == "/dev/null" {
 				file = ""
 				continue
 			}
-			file = filepath.ToSlash(p)
+			file = filepath.ToSlash(strings.TrimPrefix(p, "b/"))
 			if out[file] == nil {
 				out[file] = map[int]bool{}
 			}
@@ -48,140 +47,252 @@ func ParseUnified(diff string) ChangedLines {
 		}
 		if strings.HasPrefix(line, "@@") {
 			// @@ -a,b +c,d @@
-			plus := strings.Index(line, "+")
-			if plus < 0 {
+			fields := strings.Fields(line)
+			if len(fields) < 3 {
 				continue
 			}
-			rest := line[plus+1:]
-			end := strings.IndexAny(rest, " ,")
-			if end < 0 {
-				end = len(rest)
+			_, oldLeft = hunkRange(fields[1])
+			newLine, newLeft = hunkRange(fields[2])
+			continue
+		}
+		if !inHunk || line == "" {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			if file != "" {
+				out[file][newLine] = true
 			}
-			n, _ := strconv.Atoi(rest[:end])
-			newLine = n
-			continue
-		}
-		if file == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			out[file][newLine] = true
 			newLine++
-			continue
+			newLeft--
+		case '-':
+			oldLeft--
+		case '\\':
+		default:
+			newLine++
+			oldLeft--
+			newLeft--
 		}
-		if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
-			continue
-		}
-		if strings.HasPrefix(line, "\\") {
-			continue
-		}
-		newLine++
 	}
 	return out
 }
 
-// Filter keeps findings whose file/line is in the diff. File-level findings (line 0/1 with no snippet match) are kept if the file changed.
+func hunkRange(s string) (start, count int) {
+	s = strings.TrimLeft(s, "+-")
+	count = 1
+	if a, b, ok := strings.Cut(s, ","); ok {
+		s = a
+		count, _ = strconv.Atoi(b)
+	}
+	start, _ = strconv.Atoi(s)
+	return start, count
+}
+
+var manifests = map[string]bool{
+	"package.json": true, "package-lock.json": true, "npm-shrinkwrap.json": true, "yarn.lock": true, "pnpm-lock.yaml": true,
+	"bun.lock": true, "bun.lockb": true, "go.mod": true, "go.sum": true, "requirements.txt": true, "pyproject.toml": true,
+	"poetry.lock": true, "uv.lock": true, "pipfile": true, "pipfile.lock": true, "cargo.toml": true, "cargo.lock": true,
+	"gemfile": true, "gemfile.lock": true,
+}
+
+func manifestChanged(dirOf string, changed ChangedLines) bool {
+	for p := range changed {
+		if manifests[strings.ToLower(path.Base(p))] && path.Dir(p) == dirOf {
+			return true
+		}
+	}
+	return false
+}
+
+// Introduced reports whether a finding was introduced by the changed lines.
+// Paths are compared exactly; there is no suffix matching.
+func Introduced(f finding.Finding, changed ChangedLines) bool {
+	rel := path.Clean(filepath.ToSlash(f.File))
+	hit := func(file string, line int) bool {
+		m, ok := changed[path.Clean(filepath.ToSlash(file))]
+		return ok && (m[AllLines] || m[line])
+	}
+	if hit(f.File, f.Line) {
+		return true
+	}
+	if f.EndLine > f.Line && f.EndLine-f.Line < 200 {
+		for l := f.Line + 1; l <= f.EndLine; l++ {
+			if hit(f.File, l) {
+				return true
+			}
+		}
+	}
+	for _, st := range f.Trace {
+		if hit(st.File, st.Line) {
+			return true
+		}
+	}
+	// File-level findings follow their manifest, lockfile or config file.
+	if f.Category == finding.CatDependency || f.Category == finding.CatSupply || strings.HasPrefix(f.RuleID, "osv.") {
+		return manifestChanged(path.Dir(rel), changed)
+	}
+	if _, ok := changed[rel]; ok {
+		switch {
+		case f.Line <= 0:
+			return true
+		case f.Line == 1 && (f.Category == finding.CatDocker || f.Category == finding.CatK8s || f.Category == finding.CatToxic):
+			return true
+		}
+	}
+	return false
+}
+
+// Filter keeps findings introduced by the changed lines.
 func Filter(fs []finding.Finding, changed ChangedLines, root string) []finding.Finding {
 	if changed == nil {
 		return fs
 	}
 	out := make([]finding.Finding, 0, len(fs))
 	for _, f := range fs {
-		rel := filepath.ToSlash(f.File)
-		lines, ok := changed[rel]
-		if !ok {
-			// try basename match
-			for k, v := range changed {
-				if strings.HasSuffix(rel, k) || strings.HasSuffix(k, rel) {
-					lines = v
-					ok = true
-					break
-				}
-			}
-		}
-		if !ok {
-			continue
-		}
-		if f.Line <= 0 || lines[f.Line] {
-			out = append(out, f)
-			continue
-		}
-		// keep if any trace step is on a changed line
-		keep := false
-		for _, st := range f.Trace {
-			tr := filepath.ToSlash(st.File)
-			if m, ok := changed[tr]; ok && m[st.Line] {
-				keep = true
-				break
-			}
-		}
-		if keep {
+		if Introduced(f, changed) {
 			out = append(out, f)
 		}
 	}
-	_ = root
 	return out
 }
 
 // HistorySecrets scans recent git log patches for secrets.
 func HistorySecrets(root string, maxCommits int) ([]finding.Finding, error) {
-	args := []string{"-C", root, "log", "-p", "--no-color", "--pretty=format:COMMIT %H"}
+	ms, err := HistoryMatches(root, maxCommits)
+	var fs []finding.Finding
+	for _, m := range ms {
+		fs = append(fs, m.Finding)
+	}
+	return fs, err
+}
+
+// HistoryMatches scans added lines of git history. Findings carry the real line
+// number in the newest commit that added the value and say whether the value is
+// still present at HEAD ("active") or only in history ("historical").
+func HistoryMatches(root string, maxCommits int) ([]secrets.Match, error) {
+	args := []string{"-C", root, "-c", "core.quotePath=false", "log", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--unified=0", "--pretty=format:COMMIT %H"}
 	if maxCommits > 0 {
 		args = append(args, "-n", strconv.Itoa(maxCommits))
 	}
 	cmd := exec.Command("git", args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("git log: %v", err)
+	}
+
+	byKey := map[string]int{}
+	var out []secrets.Match
+	var file, commit string
+	var block []string // consecutive added lines, so multi-line keys stay whole
+	line, start := 0, 0
+	inHunk := false
+	flush := func() {
+		if len(block) == 0 {
+			return
+		}
+		for _, m := range secrets.ScanMatches(file, []byte(strings.Join(block, "\n"))) {
+			f := &m.Finding
+			f.Line += start - 1
+			f.RuleID = "secret.history." + strings.TrimPrefix(f.RuleID, "secret.")
+			key := f.RuleID + "\x00" + file + "\x00" + m.Value
+			if i, ok := byKey[key]; ok { // log order is newest first
+				out[i].Finding.FirstSeen = short(commit)
+				continue
+			}
+			f.Title = "secret in git history: " + f.Title
+			f.Description = "This credential appeared in commit " + short(commit) + " and may still be recoverable from history."
+			f.File = file
+			f.Evidence = append(f.Evidence, "seen in commit "+short(commit))
+			f.FirstSeen, f.LastSeen = short(commit), short(commit)
+			f.Fingerprint = finding.StableFingerprint(*f)
+			byKey[key] = len(out)
+			out = append(out, m)
+		}
+		block = block[:0]
+	}
+
+	rd := bufio.NewReaderSize(stdout, 1<<16)
+	for {
+		text, rerr := rd.ReadString('\n')
+		text = strings.TrimRight(text, "\r\n")
+		switch {
+		case strings.HasPrefix(text, "COMMIT "):
+			flush()
+			commit, inHunk = strings.TrimPrefix(text, "COMMIT "), false
+		case strings.HasPrefix(text, "diff --git "):
+			flush()
+			inHunk = false
+		case !inHunk && strings.HasPrefix(text, "+++ "):
+			file = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(text, "+++ "), "b/"), "\t")
+		case strings.HasPrefix(text, "@@"):
+			flush()
+			inHunk = true
+			if i := strings.Index(text, "+"); i >= 0 {
+				rest := text[i+1:]
+				if j := strings.IndexAny(rest, " ,"); j >= 0 {
+					rest = rest[:j]
+				}
+				line, _ = strconv.Atoi(rest)
+			}
+		case inHunk && strings.HasPrefix(text, "+"):
+			if len(block) == 0 {
+				start = line
+			}
+			if len(text) > 20000 {
+				block = append(block, "")
+			} else {
+				block = append(block, text[1:])
+			}
+			line++
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	flush()
+	if err := cmd.Wait(); err != nil {
 		return nil, fmt.Errorf("git log: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
-	type seen struct {
-		f     finding.Finding
-		first string
-		last  string
-	}
-	byFP := map[string]*seen{}
-	var order []string
-	var file string
-	commit := ""
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		if strings.HasPrefix(line, "COMMIT ") {
-			commit = strings.TrimPrefix(line, "COMMIT ")
+	markHead(root, out)
+	return out, nil
+}
+
+// markHead tags each match as active or historical. Values are passed to git on
+// stdin so they never appear in the process list.
+func markHead(root string, ms []secrets.Match) {
+	present := map[string]bool{}
+	for _, m := range ms {
+		needle := m.Value
+		if i := strings.LastIndex(needle, " "); strings.HasPrefix(needle, "-----BEGIN") && i >= 0 {
+			needle = needle[i+1:]
+		}
+		if needle == "" || present[needle] {
 			continue
 		}
-		if strings.HasPrefix(line, "+++ ") {
-			file = strings.TrimPrefix(strings.TrimPrefix(line, "+++ "), "b/")
-			continue
+		cmd := exec.Command("git", "-C", root, "grep", "-q", "-F", "-f", "-", "HEAD", "--")
+		cmd.Stdin = strings.NewReader(needle + "\n")
+		present[needle] = cmd.Run() == nil
+	}
+	for i := range ms {
+		needle := ms[i].Value
+		if j := strings.LastIndex(needle, " "); strings.HasPrefix(needle, "-----BEGIN") && j >= 0 {
+			needle = needle[j+1:]
 		}
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
-			hits := secrets.ScanText(file, line[1:])
-			for i := range hits {
-				hits[i].RuleID = "secret.history." + strings.TrimPrefix(hits[i].RuleID, "secret.")
-				hits[i].Title = "secret in git history: " + hits[i].Title
-				hits[i].Description = "This credential appeared in commit " + short(commit) + " and may still be recoverable from history."
-				hits[i].File = file
-				hits[i].Line = 1
-				hits[i].Evidence = append(hits[i].Evidence, "seen in commit "+short(commit))
-				fp := finding.StableFingerprint(hits[i])
-				if prev, ok := byFP[fp]; ok {
-					prev.last = commit
-					prev.f.LastSeen = short(commit)
-					continue
-				}
-				hits[i].FirstSeen = short(commit)
-				hits[i].LastSeen = short(commit)
-				hits[i].Fingerprint = fp
-				byFP[fp] = &seen{f: hits[i], first: commit, last: commit}
-				order = append(order, fp)
-			}
+		f := &ms[i].Finding
+		if present[needle] {
+			f.SecretStatus = "active"
+			f.Evidence = append(f.Evidence, "still present at HEAD")
+		} else {
+			f.SecretStatus = "historical"
+			f.Title += " (historical only)"
+			f.Evidence = append(f.Evidence, "removed from HEAD but recoverable from git history")
 		}
 	}
-	fs := make([]finding.Finding, 0, len(order))
-	for _, fp := range order {
-		fs = append(fs, byFP[fp].f)
-	}
-	return fs, nil
 }
 
 func short(c string) string {

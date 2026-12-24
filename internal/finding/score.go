@@ -67,6 +67,8 @@ func AssignTier(f *Finding) {
 	switch {
 	case f.Confidence == ConfidenceLow || f.Reachability == ReachTestOnly:
 		f.Tier = TierReview
+	case codeRule(f.RuleID) && proofTier(f) != TierConfirmed:
+		f.Tier = proofTier(f)
 	case f.Confidence == ConfidenceHigh && (f.Reachability == ReachReachable || f.Reachability == ReachPotentially):
 		f.Tier = TierConfirmed
 	default:
@@ -95,8 +97,27 @@ func MapStandards(f *Finding) {
 }
 
 func owasp2025(f *Finding) string {
+	// Integrity and supply-chain rules inside config categories.
+	switch f.RuleID {
+	case "gha.unpinned-action", "gha.unpinned-image", "gha.known-compromised-action", "docker.latest-tag", "k8s.latest-tag":
+		return "A03:2025-Software Supply Chain Failures"
+	case "gha.pwn-request-checkout", "gha.unsafe-pr-checkout-optout", "gha.workflow-run-artifact", "gha.curl-pipe-shell", "docker.remote-pipe-shell", "docker.add-remote", "web.webhook-no-verify":
+		return "A08:2025-Software or Data Integrity Failures"
+	case "gha.expression-injection", "gha.github-env-injection":
+		return "A05:2025-Injection"
+	case "k8s.rbac-wildcard", "tf.iam-wildcard", "tf.s3-public-acl", "tf.s3-policy-public", "tf.gcs-public", "web.supabase-rls-missing", "web.firebase-open-rules", "web.supabase-service-role-client":
+		return "A01:2025-Broken Access Control"
+	}
+	switch f.CWE {
+	case "CWE-918", "CWE-601", "CWE-22":
+		return "A01:2025-Broken Access Control"
+	case "CWE-502":
+		return "A08:2025-Software or Data Integrity Failures"
+	}
 	switch f.Category {
-	case CatPath, CatRedirect, CatK8s:
+	case CatCICD, CatIaC, CatCompose, CatWebConfig, CatK8s:
+		return "A02:2025-Security Misconfiguration"
+	case CatPath, CatRedirect:
 		return "A01:2025-Broken Access Control"
 	case CatDocker, CatDoS, CatCookie:
 		return "A02:2025-Security Misconfiguration"

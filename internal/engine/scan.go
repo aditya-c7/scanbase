@@ -1,9 +1,9 @@
 package engine
 
 import (
-	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -33,6 +33,27 @@ type ScanOptions struct {
 	ShowSuppressed     bool
 	IncludeUnreachable bool
 	Progress           func(phase string)
+	Live               *Progress // optional live counters
+	Staged             bool      // scan and report only staged changes
+	Workers            int       // parallel workers; 0 means automatic
+
+	// Offline uses cached advisory data only and disables verification.
+	Offline bool
+	// VerifySecrets checks found credentials against their provider. Off by default.
+	VerifySecrets bool
+	Verifier      *secrets.Verifier
+	OSVClient     *osv.Client
+	Intel         *osv.Intel
+}
+
+// DiffSummary describes a diff-mode scan.
+type DiffSummary struct {
+	Base         string `json:"base"`
+	MergeBase    string `json:"merge_base,omitempty"`
+	Staged       bool   `json:"staged,omitempty"`
+	ChangedFiles int    `json:"changed_files"`
+	New          int    `json:"new"`
+	Existing     int    `json:"existing"`
 }
 
 // ScanResult is the output of a scan.
@@ -44,10 +65,16 @@ type ScanResult struct {
 	Warnings []string
 	Surface  surface.Report
 	Phases   []string
+	Skipped  []SkippedFile
+	Diff     *DiffSummary
+	// Sources holds lines of files that have findings, for code frames.
+	Sources    map[string][]string
+	RepoPrefix string // scan root relative to the repository top level
 }
 
 func (o ScanOptions) note(phase string, res *ScanResult) {
 	res.Phases = append(res.Phases, phase)
+	o.Live.setEngine(phase)
 	if o.Progress != nil {
 		o.Progress(phase)
 	}
@@ -76,6 +103,31 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		cfg = loaded
 	}
 
+	// A staged scan reads the index, not the working tree.
+	origRoot := abs
+	var changes *gitdiff.Changes
+	if opts.Staged || opts.DiffRef != "" {
+		diffRoot := abs
+		if !isDir(abs) {
+			diffRoot = filepath.Dir(abs)
+		}
+		changes, err = gitdiff.Collect(diffRoot, opts.DiffRef, opts.Staged)
+		if err != nil {
+			return ScanResult{}, err
+		}
+		if opts.Staged {
+			tmp, cleanup, err := gitdiff.MaterializeIndex(diffRoot)
+			if err != nil {
+				return ScanResult{}, err
+			}
+			defer cleanup()
+			if !isDir(abs) {
+				tmp = filepath.Join(tmp, filepath.Base(abs))
+			}
+			abs = tmp
+		}
+	}
+
 	skipDemo := opts.SkipDemo
 	if !ShouldScanDemo(abs) && !opts.SkipDemo {
 		skipDemo = true
@@ -84,11 +136,16 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		skipDemo = false
 	}
 
-	files, err := Walk(WalkOptions{Root: abs, SkipDemo: skipDemo, RespectGitignore: true})
+	var result ScanResult
+	opts.Live.setEngine("Discover")
+	files, err := Walk(WalkOptions{Root: abs, SkipDemo: skipDemo, RespectGitignore: true, Workers: opts.Workers,
+		OnSkip: func(s SkippedFile) { result.Skipped = append(result.Skipped, s) }})
 	if err != nil {
 		return ScanResult{}, err
 	}
-	var result ScanResult
+	if opts.Live != nil {
+		opts.Live.Total.Store(int64(len(files)))
+	}
 	opts.note(fmt.Sprintf("Discover (%d files)", len(files)), &result)
 
 	surfIn := make([]surface.Input, 0, len(files))
@@ -103,109 +160,120 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	opts.note("Attack surface", &result)
 
 	var findings []Finding
+	var matches []secrets.Match
 	var goFiles []golang.SourceFile
 	goOpts := golang.Options{ExtraSources: cfg.Taint.Sources, ExtraSinks: cfg.Taint.Sinks}
 	fileLines := map[string][]string{}
 
-	for _, f := range files {
-		if cfg.IgnoredPath(f.Rel) {
+	opts.Live.setEngine("Files")
+	perFile := make([][]Finding, len(files))
+	perMatch := make([][]secrets.Match, len(files))
+	ignored := make([]bool, len(files))
+	for i, f := range files {
+		ignored[i] = cfg.IgnoredPath(f.Rel)
+		if ignored[i] {
 			continue
 		}
 		fileLines[f.Rel] = f.Lines
 		fileLines[f.Path] = f.Lines
 		if golang.IsGoFile(f.Path) {
 			goFiles = append(goFiles, golang.SourceFile{Path: f.Path, Src: f.Content})
-		} else {
-			findings = append(findings, polyglot.Analyze(f.Path, f.Content)...)
-		}
-		findings = append(findings, secrets.ScanFile(f.Path, f.Content)...)
-		if len(cfg.CustomRules) > 0 {
-			findings = append(findings, ApplyCustomRules(f.Path, f.Rel, f.Content, cfg.CustomRules)...)
 		}
 	}
+	parallel(len(files), opts.Workers, func(i int) {
+		if ignored[i] {
+			opts.Live.add(1, 0)
+			return
+		}
+		f := files[i]
+		var out []Finding
+		if !golang.IsGoFile(f.Path) && !configOwned(f.Rel) {
+			out = append(out, polyglot.Analyze(f.Path, f.Content)...)
+		}
+		perMatch[i] = secrets.ScanMatches(f.Path, f.Content)
+		for _, m := range perMatch[i] {
+			out = append(out, m.Finding)
+		}
+		if len(cfg.CustomRules) > 0 {
+			out = append(out, ApplyCustomRules(f.Path, f.Rel, f.Content, cfg.CustomRules)...)
+		}
+		perFile[i] = out
+		opts.Live.add(1, len(out))
+	})
+	for i, out := range perFile {
+		findings = append(findings, out...)
+		matches = append(matches, perMatch[i]...)
+	}
 
-	for _, group := range golang.GroupByDir(goFiles) {
-		findings = append(findings, golang.AnalyzePackage(group, goOpts)...)
+	opts.Live.setEngine("Go AST")
+	groups := golang.GroupByDir(goFiles)
+	dirs := make([]string, 0, len(groups))
+	for d := range groups {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	perDir := make([][]Finding, len(dirs))
+	parallel(len(dirs), opts.Workers, func(i int) {
+		perDir[i] = golang.AnalyzePackage(groups[dirs[i]], goOpts)
+		opts.Live.add(0, len(perDir[i]))
+	})
+	for _, out := range perDir {
+		findings = append(findings, out...)
 	}
 	opts.note("Go AST", &result)
-	opts.note("JS/TS/Py lex", &result)
+	opts.note("JS/TS/Py AST", &result)
 	opts.note("Secrets", &result)
 
+	config, services := scanConfig(files, cfg, surf)
+	findings = mergeConfig(findings, config)
+	opts.note("CI/CD, IaC, web config", &result)
+
 	var warnings []string
-	mans := make([]osv.Manifest, 0, len(files))
-	for _, f := range files {
-		mans = append(mans, osv.Manifest{Path: f.Path, Rel: f.Rel, Content: f.Content, Lines: f.Lines})
+	for _, s := range result.Skipped {
+		warnings = append(warnings, fmt.Sprintf("not scanned: %s (%s)", s.Path, s.Reason))
 	}
-	pkgs, drifts := osv.ResolvePackages(mans)
-	for _, d := range drifts {
-		findings = append(findings, supply.DriftFindings(d.Name, d.Detail))
-	}
-	if opts.OSV {
-		client := osv.NewClient()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		osvFindings, err := client.Audit(ctx, pkgs)
-		cancel()
-		if err != nil {
-			warnings = append(warnings, err.Error())
-		} else {
-			findings = append(findings, osvFindings...)
-		}
-	}
+	depFindings, depWarnings := scanDependencies(opts, files, cfg, reachIn, supplyIn)
+	findings = append(findings, depFindings...)
+	warnings = append(warnings, depWarnings...)
 	opts.note("Lockfiles/OSV", &result)
 
 	findings = append(findings, supply.Analyze(supplyIn)...)
 	opts.note("Supply chain", &result)
 
-	graph := reach.Build(reachIn)
-	reach.Tag(findings, graph)
-	reach.GroupRootCause(findings)
-
 	if opts.GitHistory {
-		histRoot := abs
-		if infoIsFile(abs) {
-			histRoot = filepath.Dir(abs)
-		}
-		depth := opts.GitHistoryDepth
-		if depth == 0 && !opts.GitHistory {
-			depth = 200
-		}
-		if opts.GitHistoryDepth == 0 {
-			// 0 means full history when the flag is explicitly set by the CLI defaulting logic.
-			// ScanOptions uses GitHistoryDepth < 0 as "unset, default 200".
-		}
-		if opts.GitHistoryDepth < 0 {
-			depth = 200
-		} else {
-			depth = opts.GitHistoryDepth
-		}
-		hist, err := gitdiff.HistorySecrets(histRoot, depth)
+		// History always comes from the real repository, also for staged scans.
+		hist, err := scanHistory(opts, origRoot)
 		if err != nil {
 			warnings = append(warnings, err.Error())
-		} else {
-			findings = append(findings, hist...)
 		}
+		var added []secrets.Match
+		findings, added = mergeHistory(findings, matches, hist)
+		matches = append(matches, added...)
 	}
+	verifySecrets(opts, matches, findings)
 
-	Relativize(findings, abs)
+	relRoot := abs
+	if !isDir(abs) {
+		relRoot = filepath.Dir(abs)
+	}
+	Relativize(findings, relRoot)
 
 	postPass(findings, fileLines, surf)
-	findings = append(findings, combo.Find(findings, surf)...)
+	// Disabled rules must not feed attack paths either.
+	enabled := findings[:0]
+	for _, f := range findings {
+		if !cfg.Disabled(f.RuleID) {
+			enabled = append(enabled, f)
+		}
+	}
+	findings = enabled
+	combos := combo.Find(findings, surf, services...)
+	suppressInline(combos, fileLines)
+	findings = append(findings, combos...)
 	opts.note("Toxic combos", &result)
 
 	postPass(findings, fileLines, surf)
 	opts.note("Priority score", &result)
-
-	if opts.DiffRef != "" {
-		diffRoot := abs
-		if infoIsFile(abs) {
-			diffRoot = filepath.Dir(abs)
-		}
-		changed, err := gitdiff.Diff(diffRoot, opts.DiffRef)
-		if err != nil {
-			return ScanResult{}, err
-		}
-		findings = gitdiff.Filter(findings, changed, diffRoot)
-	}
 
 	filtered := findings[:0]
 	for _, f := range findings {
@@ -222,6 +290,12 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 	findings = Dedup(findings)
 	AssignFingerprints(findings)
 
+	total := len(findings)
+	if changes != nil {
+		findings = gitdiff.Filter(findings, changes.Lines, abs)
+		warnings = append(warnings, changes.Warnings...)
+	}
+
 	if opts.Baseline != "" {
 		b, err := LoadBaseline(opts.Baseline)
 		if err != nil {
@@ -229,11 +303,35 @@ func Scan(opts ScanOptions) (ScanResult, error) {
 		}
 		findings = FilterBaseline(findings, b)
 	}
+	if changes != nil {
+		result.Diff = &DiffSummary{Base: changes.Ref, MergeBase: changes.MergeBase, Staged: changes.Staged,
+			ChangedFiles: len(changes.Lines), New: len(findings), Existing: total - len(findings)}
+	}
 
 	findings = FilterSeverity(findings, opts.MinSeverity)
 	finding.SortFindings(findings)
 
-	result.Root = abs
+	result.Sources = map[string][]string{}
+	keep := func(file string) {
+		if l, ok := fileLines[file]; ok {
+			result.Sources[file] = l
+		}
+	}
+	for _, f := range findings {
+		keep(f.File)
+		for _, st := range f.Trace {
+			keep(st.File)
+		}
+	}
+	if isDir(origRoot) {
+		result.RepoPrefix = gitdiff.Prefix(origRoot)
+	} else {
+		result.RepoPrefix = gitdiff.Prefix(filepath.Dir(origRoot))
+	}
+	if findings == nil {
+		findings = []Finding{}
+	}
+	result.Root = origRoot
 	result.Findings = findings
 	result.Files = len(files)
 	result.Duration = time.Since(start)
@@ -261,16 +359,30 @@ func postPass(fs []Finding, lines map[string][]string, surf surface.Report) {
 		f.Evidence = uniqueStrings(f.Evidence)
 		finding.MapStandards(f)
 		finding.AssignTier(f)
+		if ig, ok := finding.IgnoreFor(srcLines, f.Line, f.RuleID); ok && f.Line > 0 {
+			f.Tier = finding.TierSuppressed
+			f.SuppressedReason = ig.Reason
+		}
+		if f.Column == 0 && f.Line > 0 && f.Line <= len(srcLines) {
+			if snip := strings.TrimSpace(f.Snippet); snip != "" {
+				if i := strings.Index(srcLines[f.Line-1], snip); i >= 0 {
+					f.Column = i + 1
+				}
+			}
+		}
 		exposed := surface.Hotspot(surf, f.File, f.Line)
 		if exposed {
 			f.Evidence = appendUnique(f.Evidence, "located on an unauthenticated or publicly bound entry point")
 		}
 		f.Priority = finding.ScorePriority(*f, exposed, f.Category == finding.CatToxic)
+		if strings.HasPrefix(f.RuleID, "osv.") {
+			f.Priority = finding.ScoreDependency(*f)
+		}
+		if f.Verification == secrets.VerifyLive {
+			f.Priority = min(1000, f.Priority+100)
+		}
 		if f.VerifyCommand == "" {
 			f.VerifyCommand = "scanbase scan " + f.File
-		}
-		if f.FixDiff == "" && f.Remediation != "" {
-			f.FixDiff = "# " + f.Remediation
 		}
 	}
 }

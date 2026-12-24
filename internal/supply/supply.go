@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -19,7 +20,7 @@ type File struct {
 }
 
 var (
-	reCurl   = regexp.MustCompile(`(?i)\b(curl|wget)\b`)
+	reCurl   = regexp.MustCompile(`(?i)\b(curl|wget|invoke-webrequest)\b`)
 	reNodeE  = regexp.MustCompile(`node\s+-e\b`)
 	reB64    = regexp.MustCompile(`(?i)base64\s+(-d|--decode)|atob\s*\(`)
 	rePipe   = regexp.MustCompile(`\|\s*(sh|bash|zsh)\b`)
@@ -27,14 +28,6 @@ var (
 	reFnB64  = regexp.MustCompile(`Function\s*\(\s*Buffer\.from\s*\([^)]*base64`)
 	reEscape = regexp.MustCompile(`\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}`)
 )
-
-var popular = []string{
-	"lodash", "react", "express", "axios", "chalk", "commander", "debug", "moment",
-	"request", "async", "underscore", "vue", "webpack", "typescript", "jquery",
-	"next", "eslint", "prettier", "dotenv", "uuid", "rxjs", "socket.io", "mongoose",
-	"fastapi", "django", "flask", "requests", "numpy", "pandas", "pytest", "boto3",
-	"urllib3", "setuptools", "pip", "cryptography", "pyyaml", "jinja2", "click",
-}
 
 // Analyze runs offline supply-chain checks.
 func Analyze(files []File) []finding.Finding {
@@ -50,9 +43,8 @@ func Analyze(files []File) []finding.Finding {
 		case "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "npm-shrinkwrap.json":
 			hasLock = true
 			locks[base] = true
-			if base == "package-lock.json" || base == "npm-shrinkwrap.json" {
-				fs = append(fs, checkLockInstall(f)...)
-			}
+		case "requirements.txt":
+			fs = append(fs, checkRequirements(f)...)
 		case "go.mod":
 			fs = append(fs, checkGoMod(f)...)
 		}
@@ -83,16 +75,27 @@ func Analyze(files []File) []finding.Finding {
 	return fs
 }
 
-// DriftFindings turns lockfile disagreements into findings.
-func DriftFindings(name, detail string) finding.Finding {
-	return finding.Finding{
-		RuleID: "supply.lockfile-drift", Title: "lockfiles disagree on " + name,
-		Description: "Multiple lockfiles resolve different versions of the same package.",
-		Severity:    finding.SeverityHigh, Confidence: finding.ConfidenceHigh, Category: finding.CatSupply,
-		CWE: "CWE-1104", File: "package.json", Line: 1, Snippet: detail,
-		Evidence:    []string{detail},
-		Remediation: "Regenerate lockfiles so every package manager resolves the same version.",
+var (
+	reShellExec = regexp.MustCompile(`(?i)\beval\b|child_process|powershell\b.*-enc|/dev/tcp/|\bnc\s+-`)
+	reNetwork   = regexp.MustCompile(`(?i)https?://|\bfetch\s*\(|require\(['"](?:https?|net|dns)['"]\)`)
+	reEnv       = regexp.MustCompile(`process\.env|\$\{?[A-Z_]*(TOKEN|SECRET|KEY|PASSWORD)`)
+	reCommitPin = regexp.MustCompile(`(?:#|/tar\.gz/|/archive/)[0-9a-fA-F]{40}(?:\.tar\.gz)?$`)
+	reShorthand = regexp.MustCompile(`^[A-Za-z0-9][\w.-]*/[\w.-]+(#.*)?$`)
+)
+
+// judgeScript returns why an install script is dangerous, or "".
+func judgeScript(script string) (finding.Severity, string) {
+	switch {
+	case script == "":
+		return "", ""
+	case reCurl.MatchString(script) && rePipe.MatchString(script):
+		return finding.SeverityCritical, "downloads and pipes into a shell"
+	case reEnv.MatchString(script) && (reNetwork.MatchString(script) || reCurl.MatchString(script)):
+		return finding.SeverityCritical, "reads environment secrets and talks to the network"
+	case reCurl.MatchString(script), reNodeE.MatchString(script), reB64.MatchString(script), rePipe.MatchString(script), reShellExec.MatchString(script):
+		return finding.SeverityHigh, "install script has network, eval, decode, or shell-pipe capability"
 	}
+	return "", ""
 }
 
 func checkPackageJSON(f File) []finding.Finding {
@@ -112,12 +115,9 @@ func checkPackageJSON(f File) []finding.Finding {
 		}
 		sev := finding.SeverityMedium
 		evidence := []string{"package.json scripts." + hook + " = " + script}
-		if reCurl.MatchString(script) || reNodeE.MatchString(script) || reB64.MatchString(script) || rePipe.MatchString(script) {
-			sev = finding.SeverityHigh
-			evidence = append(evidence, "install script has network, eval, decode, or shell-pipe capability")
-			if reCurl.MatchString(script) && rePipe.MatchString(script) {
-				sev = finding.SeverityCritical
-			}
+		if bad, why := judgeScript(script); why != "" {
+			sev = bad
+			evidence = append(evidence, why)
 		}
 		fs = append(fs, finding.Finding{
 			RuleID: "supply.install-script", Title: "lifecycle script " + hook,
@@ -128,28 +128,32 @@ func checkPackageJSON(f File) []finding.Finding {
 		})
 	}
 	checkDeps := func(deps map[string]string, dev bool) {
-		for name, spec := range deps {
-			if hit, dist, target := typosquat(name); hit {
-				fs = append(fs, finding.Finding{
-					RuleID: "supply.typosquat", Title: "possible typosquat of " + target,
-					Description: name + " is within edit distance " + itoa(dist) + " of popular package " + target + ".",
-					Severity:    finding.SeverityHigh, Confidence: finding.ConfidenceMedium, Category: finding.CatSupply,
-					CWE: "CWE-1357", File: f.Rel, Line: lineOf(f.Lines, name), Snippet: name + "@" + spec,
-					Evidence:    []string{"Damerau-Levenshtein distance " + itoa(dist) + " from " + target},
-					Remediation: "Confirm the package name is intentional.",
-					Dev:         dev,
-				})
+		names := make([]string, 0, len(deps))
+		for name := range deps {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			spec := deps[name]
+			if hit, dist, target := typosquat(name, "npm"); hit {
+				f := typosquatFinding(name, target, dist, f.Rel, lineOf(f.Lines, name), name+"@"+spec)
+				f.Dev = dev
+				fs = append(fs, f)
 			}
-			if why := nonRegistry(spec); why != "" {
-				fs = append(fs, finding.Finding{
+			if why, sev := nonRegistry(spec); why != "" {
+				g := finding.Finding{
 					RuleID: "supply.non-registry", Title: "non-registry dependency " + name,
 					Description: "The dependency is not resolved from the public registry.",
-					Severity:    finding.SeverityHigh, Confidence: finding.ConfidenceHigh, Category: finding.CatSupply,
+					Severity:    sev, Confidence: finding.ConfidenceHigh, Category: finding.CatSupply,
 					CWE: "CWE-494", File: f.Rel, Line: lineOf(f.Lines, name), Snippet: name + ": " + spec,
 					Evidence:    []string{why, "spec " + spec},
-					Remediation: "Prefer registry versions pinned by a lockfile.",
+					Remediation: "Prefer registry versions, or pin git sources to a full commit SHA.",
 					Dev:         dev,
-				})
+				}
+				if sev == finding.SeverityLow {
+					g.Tier = finding.TierReview
+				}
+				fs = append(fs, g)
 			}
 		}
 	}
@@ -158,36 +162,32 @@ func checkPackageJSON(f File) []finding.Finding {
 	return fs
 }
 
-func checkLockInstall(f File) []finding.Finding {
-	var raw struct {
-		Packages map[string]struct {
-			HasInstallScript bool   `json:"hasInstallScript"`
-			Version          string `json:"version"`
-		} `json:"packages"`
+func typosquatFinding(name, target string, dist int, file string, line int, snippet string) finding.Finding {
+	return finding.Finding{
+		RuleID: "supply.typosquat", Title: "possible typosquat of " + target,
+		Description: name + " imitates the popular package " + target + ".",
+		Severity:    finding.SeverityHigh, Confidence: finding.ConfidenceMedium, Category: finding.CatSupply,
+		CWE: "CWE-1357", File: file, Line: line, Snippet: snippet,
+		Evidence:    []string{"Damerau-Levenshtein distance " + itoa(dist) + " from " + target},
+		Remediation: "Confirm the package name is intentional.",
 	}
-	if err := json.Unmarshal(f.Content, &raw); err != nil {
-		return nil
-	}
+}
+
+func checkRequirements(f File) []finding.Finding {
 	var fs []finding.Finding
-	for path, meta := range raw.Packages {
-		if !meta.HasInstallScript || path == "" {
+	for i, line := range f.Lines {
+		name := reReqName.FindString(strings.TrimSpace(line))
+		if name == "" {
 			continue
 		}
-		name := path
-		if i := strings.LastIndex(path, "node_modules/"); i >= 0 {
-			name = path[i+len("node_modules/"):]
+		if hit, dist, target := typosquat(name, "PyPI"); hit {
+			fs = append(fs, typosquatFinding(name, target, dist, f.Rel, i+1, strings.TrimSpace(line)))
 		}
-		fs = append(fs, finding.Finding{
-			RuleID: "supply.install-script", Title: "lockfile package has install script: " + name,
-			Description: "The lockfile records hasInstallScript for this package.",
-			Severity:    finding.SeverityMedium, Confidence: finding.ConfidenceMedium, Category: finding.CatSupply,
-			CWE: "CWE-506", File: f.Rel, Line: 1, Snippet: name + "@" + meta.Version,
-			Evidence:    []string{"hasInstallScript true in " + filepath.Base(f.Rel)},
-			Remediation: "Review the package install script before allowing it in CI.",
-		})
 	}
 	return fs
 }
+
+var reReqName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*`)
 
 func checkGoMod(f File) []finding.Finding {
 	var fs []finding.Finding
@@ -255,40 +255,28 @@ func checkObfuscation(f File) []finding.Finding {
 	return fs
 }
 
-func typosquat(name string) (bool, int, string) {
-	base := strings.ToLower(name)
-	base = strings.TrimPrefix(base, "@")
-	if i := strings.Index(base, "/"); i >= 0 {
-		base = base[i+1:]
-	}
-	norm := strings.ReplaceAll(base, "_", "-")
-	for _, pop := range popular {
-		if norm == pop {
-			return false, 0, ""
-		}
-		d := damerau(norm, pop)
-		limit := 1
-		if len(pop) >= 8 {
-			limit = 2
-		}
-		if d > 0 && d <= limit {
-			return true, d, pop
-		}
-	}
-	return false, 0, ""
-}
-
-func nonRegistry(spec string) string {
+// nonRegistry classifies a manifest spec that bypasses the registry. Local
+// paths that stay inside the repository are fine.
+func nonRegistry(spec string) (string, finding.Severity) {
 	s := strings.TrimSpace(spec)
+	git := strings.HasPrefix(s, "git+") || strings.HasPrefix(s, "git://") || strings.HasPrefix(s, "github:") ||
+		strings.HasPrefix(s, "gitlab:") || strings.HasPrefix(s, "bitbucket:") || reShorthand.MatchString(s)
 	switch {
-	case strings.HasPrefix(s, "git+"), strings.HasPrefix(s, "git://"), strings.HasPrefix(s, "github:"):
-		return "git dependency"
-	case strings.HasPrefix(s, "http://"), strings.HasPrefix(s, "https://"):
-		return "remote tarball"
-	case strings.HasPrefix(s, "file:"):
-		return "file dependency"
+	case git && reCommitPin.MatchString(s):
+		return "git dependency pinned to a commit", finding.SeverityLow
+	case git:
+		return "git dependency on a floating ref", finding.SeverityMedium
+	case strings.HasPrefix(s, "http://"):
+		return "remote tarball over plain http", finding.SeverityHigh
+	case strings.HasPrefix(s, "https://"):
+		return "remote tarball", finding.SeverityHigh
+	case strings.HasPrefix(s, "file:") || strings.HasPrefix(s, "link:"):
+		target := s[strings.Index(s, ":")+1:]
+		if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "..") {
+			return "file dependency outside the project", finding.SeverityMedium
+		}
 	}
-	return ""
+	return "", ""
 }
 
 func isJS(path string) bool {
@@ -336,51 +324,4 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
-}
-
-func damerau(a, b string) int {
-	ar, br := []rune(a), []rune(b)
-	la, lb := len(ar), len(br)
-	if la == 0 {
-		return lb
-	}
-	if lb == 0 {
-		return la
-	}
-	d := make([][]int, la+1)
-	for i := range d {
-		d[i] = make([]int, lb+1)
-		d[i][0] = i
-	}
-	for j := 0; j <= lb; j++ {
-		d[0][j] = j
-	}
-	for i := 1; i <= la; i++ {
-		for j := 1; j <= lb; j++ {
-			cost := 1
-			if ar[i-1] == br[j-1] {
-				cost = 0
-			}
-			d[i][j] = min3(d[i-1][j]+1, d[i][j-1]+1, d[i-1][j-1]+cost)
-			if i > 1 && j > 1 && ar[i-1] == br[j-2] && ar[i-2] == br[j-1] {
-				if d[i-2][j-2]+1 < d[i][j] {
-					d[i][j] = d[i-2][j-2] + 1
-				}
-			}
-		}
-	}
-	return d[la][lb]
-}
-
-func min3(a, b, c int) int {
-	if a < b {
-		if a < c {
-			return a
-		}
-		return c
-	}
-	if b < c {
-		return b
-	}
-	return c
 }

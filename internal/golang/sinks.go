@@ -12,6 +12,10 @@ func (a *analyzer) checkExprSinks(e ast.Expr, env *taintEnv, fn *ast.FuncDecl) {
 		return
 	}
 	ast.Inspect(e, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			a.walkClosure(lit, nil, env, fn)
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -54,15 +58,20 @@ func (a *analyzer) checkCallSink(call *ast.CallExpr, env *taintEnv, fn *ast.Func
 	// Open redirect
 	if recv == "http" && name == "Redirect" && len(call.Args) >= 3 {
 		tv := a.eval(call.Args[2], env)
-		if tv.tainted && !tv.neutralized() {
+		if tv.tainted && !tv.neutralized() && !a.sameOrigin(call.Args[2], env) {
+			conf := finding.ConfidenceHigh
+			if tv.contained {
+				conf = finding.ConfidenceMedium // a prefix check exists
+			}
 			a.taintFinding(call, tv, finding.Finding{
+				Confidence:  conf,
 				RuleID:      "go.open-redirect",
 				Title:       "Open redirect via tainted URL",
 				Description: "http.Redirect is called with a destination derived from untrusted input, allowing phishing redirects.",
 				Severity:    finding.SeverityHigh,
-				Category:    finding.CatXSS,
+				Category:    finding.CatRedirect,
 				CWE:         "CWE-601",
-				OWASP:       "A01:2021-Broken Access Control",
+				OWASP:       "A01:2025-Broken Access Control",
 				Remediation: "Allow-list redirect targets or require a relative path that stays on this host.",
 				FixSnippet:  "if !strings.HasPrefix(next, \"/\") || strings.HasPrefix(next, \"//\") { next = \"/\" }\nhttp.Redirect(w, r, next, http.StatusFound)",
 			})
@@ -111,6 +120,9 @@ func (a *analyzer) checkCallSink(call *ast.CallExpr, env *taintEnv, fn *ast.Func
 	}
 
 	// SSRF
+	if (name == "Get" || name == "Head" || name == "Post" || name == "PostForm") && len(call.Args) > 0 && a.isHTTPClient(recv) {
+		a.maybeSSRF(call, call.Args[0], env, "http.Client."+name)
+	}
 	switch {
 	case recv == "http" && (name == "Get" || name == "Head" || name == "Post" || name == "PostForm"):
 		if len(call.Args) > 0 {
@@ -138,7 +150,7 @@ func (a *analyzer) checkCallSink(call *ast.CallExpr, env *taintEnv, fn *ast.Func
 					Severity:    finding.SeverityHigh,
 					Category:    finding.CatXSS,
 					CWE:         "CWE-79",
-					OWASP:       "A03:2021-Injection",
+					OWASP:       "A05:2025-Injection",
 					Remediation: "Keep untrusted data as plain strings and let html/template escape it. Never convert request input to template.HTML/JS.",
 					FixSnippet:  "// pass the raw string into the template; html/template escapes by default\n_ = tmpl.Execute(w, data)",
 				})
@@ -158,7 +170,7 @@ func (a *analyzer) checkCallSink(call *ast.CallExpr, env *taintEnv, fn *ast.Func
 					Severity:    finding.SeverityHigh,
 					Category:    finding.CatXSS,
 					CWE:         "CWE-79",
-					OWASP:       "A03:2021-Injection",
+					OWASP:       "A05:2025-Injection",
 					Remediation: "HTML-escape untrusted output or render it through html/template.",
 					FixSnippet:  "io.WriteString(w, html.EscapeString(user))",
 				})
@@ -177,7 +189,7 @@ func (a *analyzer) checkCallSink(call *ast.CallExpr, env *taintEnv, fn *ast.Func
 						Severity:    finding.SeverityHigh,
 						Category:    finding.CatXSS,
 						CWE:         "CWE-79",
-						OWASP:       "A03:2021-Injection",
+						OWASP:       "A05:2025-Injection",
 						Remediation: "Escape untrusted values with html.EscapeString before writing, or use html/template.",
 						FixSnippet:  "fmt.Fprint(w, html.EscapeString(user))",
 					})
@@ -225,7 +237,7 @@ func (a *analyzer) maybeSQL(call *ast.CallExpr, query ast.Expr, env *taintEnv, m
 		Severity:    finding.SeverityCritical,
 		Category:    finding.CatSQLi,
 		CWE:         "CWE-89",
-		OWASP:       "A03:2021-Injection",
+		OWASP:       "A05:2025-Injection",
 		Remediation: "Keep the SQL text constant and pass user input only as query arguments (placeholders).",
 		FixSnippet:  "db.Query(\"SELECT * FROM users WHERE id = $1\", id)",
 	})
@@ -254,7 +266,7 @@ func (a *analyzer) maybeCmd(call *ast.CallExpr, env *taintEnv) {
 			Severity:    finding.SeverityCritical,
 			Category:    finding.CatCMDi,
 			CWE:         "CWE-78",
-			OWASP:       "A03:2021-Injection",
+			OWASP:       "A05:2025-Injection",
 			Remediation: "Use a fixed executable and pass untrusted data only as separate argv entries — never through a shell.",
 			FixSnippet:  "exec.Command(\"/usr/bin/convert\", userFile)",
 		})
@@ -274,7 +286,7 @@ func (a *analyzer) maybeCmd(call *ast.CallExpr, env *taintEnv) {
 				Severity:    finding.SeverityCritical,
 				Category:    finding.CatCMDi,
 				CWE:         "CWE-78",
-				OWASP:       "A03:2021-Injection",
+				OWASP:       "A05:2025-Injection",
 				Remediation: "Avoid shells. Invoke the target binary directly with argv, and validate inputs.",
 				FixSnippet:  "exec.Command(\"grep\", \"-F\", userPattern, path)",
 			})
@@ -304,7 +316,7 @@ func (a *analyzer) maybePath(call *ast.CallExpr, pathArg ast.Expr, env *taintEnv
 		Severity:    finding.SeverityHigh,
 		Category:    finding.CatPath,
 		CWE:         "CWE-22",
-		OWASP:       "A01:2021-Broken Access Control",
+		OWASP:       "A01:2025-Broken Access Control",
 		Remediation: "Clean the path, join it under a fixed base directory, and reject any result that escapes the base.",
 		FixSnippet:  "clean := filepath.Clean(filepath.Join(base, user))\nif !strings.HasPrefix(clean, filepath.Clean(base)+string(os.PathSeparator)) { return err }",
 	})
@@ -312,7 +324,7 @@ func (a *analyzer) maybePath(call *ast.CallExpr, pathArg ast.Expr, env *taintEnv
 
 func (a *analyzer) maybeSSRF(call *ast.CallExpr, urlArg ast.Expr, env *taintEnv, sink string) {
 	tv := a.eval(urlArg, env)
-	if !tv.tainted || tv.neutralized() {
+	if !tv.tainted || tv.neutralized() || a.fixedHost(urlArg, env) {
 		return
 	}
 	a.taintFinding(call, tv, finding.Finding{
@@ -322,7 +334,7 @@ func (a *analyzer) maybeSSRF(call *ast.CallExpr, urlArg ast.Expr, env *taintEnv,
 		Severity:    finding.SeverityHigh,
 		Category:    finding.CatSSRF,
 		CWE:         "CWE-918",
-		OWASP:       "A10:2021-Server-Side Request Forgery",
+		OWASP:       "A01:2025-Broken Access Control",
 		Remediation: "Allow-list schemes and hosts, resolve DNS, and block link-local / private ranges before fetching.",
 		FixSnippet:  "u, err := url.Parse(raw)\nif err != nil || u.Scheme != \"https\" || !allowedHost(u.Hostname()) { return err }",
 	})
