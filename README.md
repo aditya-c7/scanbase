@@ -1,98 +1,60 @@
 # faultline
 
-Blazing-fast, single-binary Go terminal hunter for **real bugs and security vulnerabilities**. Version 2.0.0 adds lexical context, lockfile-first OSV scoring, supply-chain checks, attack-surface mapping, toxic combinations, and an interactive shell. AST taint analysis for Go, high-signal polyglot rules, secret scanning, optional OSV and git-history modes, SARIF for CI, and an interactive TUI.
+A single-binary Go security and bug audit tool for your terminal. Built for startups and teams who want real, exploitable findings without SAST noise.
 
 ## Install
 
 ```bash
-go install github.com/aditya-c7/faultline/cmd/faultline@latest
-# or from a checkout:
-go build -o bin/faultline ./cmd/faultline
+git clone https://github.com/aditya-c7/faultline.git
+cd faultline
+go build -o faultline ./cmd/faultline
 ```
 
-## Quickstart
+## Quick Start
 
 ```bash
-# see every detector fire on a bundled vulnerable sample
-./bin/faultline demo
+# Launch the interactive terminal shell (with / slash commands)
+./faultline
 
-# scan a repo
-./bin/faultline scan .
-./bin/faultline scan . --format sarif > faultline.sarif
-./bin/faultline scan . --format md > faultline-audit.md
-./bin/faultline scan . --format html > faultline-audit.html
-./bin/faultline scan . --severity high --fail-on high
+# Scan a repo with CVE lookup and git-history secret checks
+./faultline scan . --osv --git-history
 
-# interactive shell (TTY) or findings browser
-./bin/faultline
-./bin/faultline shell .
-./bin/faultline tui .
-./bin/faultline demo --tui
+# Generate an executive HTML or Markdown audit report
+./faultline scan . --osv --format html > audit-report.html
+./faultline scan . --osv --format md > audit-report.md
+
+# Try it on the built-in vulnerable sample
+./faultline demo
 ```
 
-## What it finds
+## Interactive Shell Commands
 
-**Go (AST + inter-procedural taint within a package)**  
-SQL injection, command injection, path traversal, SSRF, XSS, open redirect, GORM `Raw`/`Where` injection. Traces record `Source → helper call/return → Sink`. Sanitizers (`strconv.Atoi`/`ParseInt`, `html.EscapeString`, `url.QueryEscape`, `filepath.Clean` + prefix check, parameterized SQL) suppress false positives.
+Run `./faultline` (or `./faultline shell .`) and type `/` for autocomplete:
 
-**Go bugs**  
-`defer` in loops, uncancelled contexts, handler goroutine leaks, `time.After` in `for/select`, copied mutex/WaitGroup, Slowloris (`ListenAndServe` / missing timeouts), unbounded `http.Client`, weak crypto/TLS, `math/rand` in token functions, insecure cookies, JWT `ParseUnverified` / hardcoded secrets / `alg=none`, world-writable modes, unchecked `Commit`/`WriteFile`/`Copy`/`Unmarshal`/`Close`.
+- `/scan` · `/rescan` · `/diff <ref>` — run or narrow a scan
+- `/explain <id>` · `/fix <id>` — inspect evidence, taint trace, and patch preview
+- `/surface` · `/supply` · `/deps` · `/combos` · `/secrets` — jump to a view
+- `/filter` · `/suppress <id> [reason]` · `/show` — filter or triage findings
+- `/report html|md|sarif|json` — export a report
 
-**Polyglot**  
-JS/TS: `eval`, `new Function`, `dangerouslySetInnerHTML`, interpolated `child_process`, SQL interpolation, `rejectUnauthorized: false`, wildcard CORS + credentials.  
-Python: `eval`/`exec`, `pickle`, `yaml.load` without SafeLoader, `shell=True`, `verify=False`, formatted SQL.  
-Docker/K8s: root user, `curl | sh`, secrets in ENV/ARG, `chmod 777`, `privileged`, `allowPrivilegeEscalation`.
+## What It Checks
 
-**Secrets**  
-AWS `AKIA…`, GitHub `ghp_` / `github_pat_`, Stripe `sk_live_`, OpenAI/Anthropic/xAI-style keys, PEM private keys, DB URLs with passwords, high-entropy assignments. Placeholders and `// faultline:ignore` are respected. `--git-history` scans recent patches.
+- **Go (AST + taint tracking):** SQLi, command injection, path traversal, SSRF, XSS, open redirect, JWT/TLS/crypto flaws, goroutine/context leaks, Slowloris, unchecked errors.
+- **JS / TS / Python / Infra:** Import- and comment-aware checks for `child_process`, `eval`, SQL interpolation, unsafe CORS/TLS, `pickle`/`yaml.load`, Docker root/secrets, and privileged K8s pods.
+- **Dependencies (`--osv`):** Lockfile-first CVE lookup (`package-lock.json`, `bun.lock`, `pnpm-lock.yaml`, `yarn.lock`, `go.mod`/`go.sum`) with CVSS severity and import reachability.
+- **Supply Chain (offline):** Install scripts, typosquats, non-registry dependencies, obfuscated JS, and lockfile drift.
+- **Secrets (`--git-history`):** Provider keys, PEMs, DB URLs, and high-entropy assignments, with test/placeholder files downgraded to `Review`.
+- **Attack Surface & Toxic Combinations:** Maps routes, `0.0.0.0` binds, and unauthenticated endpoints, then flags compound risks (like exposed port + reachable CVE or hardcoded secret).
 
-**Dependencies**  
-`--osv` parses `go.mod`, `package.json`, `requirements.txt` and queries [OSV.dev](https://osv.dev).
-
-## Team workflow
+## CI Usage
 
 ```bash
-# only lines changed vs main
-faultline scan . --diff main --fail-on high
+# Scan only changes vs main and fail on High+ Confirmed/Likely issues
+faultline scan . --diff main --fail-on high --format sarif > faultline.sarif
 
-# freeze legacy debt, fail CI on new issues
+# Freeze existing issues and fail only on new ones
 faultline scan . --save-baseline .faultline-baseline.json
 faultline scan . --baseline .faultline-baseline.json --fail-on high
 ```
 
-`.faultline.yaml`:
-
-```yaml
-ignore_paths:
-  - testdata/**
-disable_rules:
-  - go.http-no-timeout
-custom_rules:
-  - id: custom.todo
-    pattern: DANGERZONE
-    severity: high
-    message: forbidden marker
-taint:
-  sources: ["MyInput"]
-  sinks: ["Dangerous.Run"]
-```
-
-## TUI keys
-
-| Key | Action |
-| --- | --- |
-| `j`/`k` | move |
-| `/` | search |
-| `1`–`5` | severity floor |
-| `c` | cycle category |
-| `f` | clear filters |
-| `tab` | switch pane |
-| `e` / `E` | export SARIF / JSON |
-| `?` | help |
-| `q` | quit |
-
-## Output
-
-`--format text` (default), `json`, `sarif` (SARIF 2.1.0), `md`, `html`.
-
-Markdown and HTML are **executive pre-audit reports**: Security Grade A–F, residual/risk score, domain breakdown (Injection, Auth/Session, Crypto/TLS, Concurrency/DoS, Secrets, Dependencies/CVEs, Infra/Containers), OWASP Top 10 (2025) + CWE mapping, attack surface, a standards coverage matrix, and a Fix First remediation roadmap a founder or CTO can hand to the team.
+Configure `ignore_paths`, `disable_rules`, `custom_rules`, and custom `taint` sources/sinks in `.faultline.yaml`. Suppress one line inline with `// faultline-ignore RULE -- reason`.
