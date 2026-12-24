@@ -1,0 +1,52 @@
+package engine
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/aditya-c7/faultline/internal/demo"
+)
+
+func TestDemoCatchesToxicCombos(t *testing.T) {
+	dir, err := demo.Materialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	res, err := Scan(ScanOptions{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range res.Findings {
+		got[f.RuleID] = true
+		if len(f.Evidence) == 0 {
+			t.Fatalf("finding missing evidence: %#v", f)
+		}
+	}
+	for _, id := range []string{"js.child-process", "js.eval", "secret.aws-akia", "combo.exposed-secret", "combo.unauth-injection", "combo.install-unpinned", "combo.weak-jwt-auth"} {
+		if !got[id] {
+			t.Errorf("demo missing %s", id)
+		}
+	}
+}
+
+func TestSelfScanHasNoConfirmed(t *testing.T) {
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Skip("module root not found")
+	}
+	res, err := Scan(ScanOptions{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.Tier == "confirmed" {
+			t.Errorf("confirmed finding on self-scan: %s %s:%d %v", f.RuleID, f.File, f.Line, f.Evidence)
+		}
+	}
+}
