@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/aditya-c7/faultline/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/engine"
 )
 
 const Version = "2.0.0"
@@ -33,7 +33,7 @@ func writeJSON(w io.Writer, res engine.ScanResult) error {
 	enc.SetIndent("", "  ")
 	enc.SetEscapeHTML(false)
 	return enc.Encode(map[string]any{
-		"tool":     "faultline",
+		"tool":     "scanbase",
 		"version":  Version,
 		"root":     res.Root,
 		"files":    res.Files,
@@ -59,7 +59,7 @@ func writeText(w io.Writer, res engine.ScanResult, color bool) error {
 			suppressed++
 		}
 	}
-	header := fmt.Sprintf("faultline  %s  grade=%s  files=%d  findings=%d  risk=%d/100  %s",
+	header := fmt.Sprintf("scanbase  %s  grade=%s  files=%d  findings=%d  risk=%d/100  %s",
 		res.Root, audit.Grade, res.Files, len(res.Findings), risk, res.Duration.Round(time.Millisecond))
 	fmt.Fprintln(w, paint(color, "1;36", header))
 	fmt.Fprintf(w, "  tiers  confirmed+likely grade inputs=%d  review=%d  suppressed=%d\n", len(graded), review, suppressed)
@@ -226,7 +226,7 @@ func writeSARIF(w io.Writer, res engine.ScanResult) error {
 					Region:           sarifRegion{StartLine: line, StartColumn: f.Column},
 				},
 			}},
-			Fingerprints: map[string]string{"faultline/v1": f.Fingerprint},
+			Fingerprints: map[string]string{"scanbase/v1": f.Fingerprint},
 		}
 		if len(f.Trace) > 0 {
 			var locs []sarifThreadLoc
@@ -256,9 +256,9 @@ func writeSARIF(w io.Writer, res engine.ScanResult) error {
 		Version: "2.1.0",
 		Runs: []sarifRun{{
 			Tool: sarifTool{Driver: sarifDriver{
-				Name:           "faultline",
+				Name:           "scanbase",
 				Version:        Version,
-				InformationURI: "https://github.com/aditya-c7/faultline",
+				InformationURI: "https://github.com/aditya-c7/scanbase",
 				Rules:          ruleList,
 			}},
 			Results: results,

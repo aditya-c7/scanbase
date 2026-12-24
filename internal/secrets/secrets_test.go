@@ -3,7 +3,7 @@ package secrets
 import (
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/finding"
 )
 
 func TestKnownSecrets(t *testing.T) {
@@ -64,7 +64,7 @@ func TestEntropyAndIgnore(t *testing.T) {
 	if len(ScanFile("a.go", src)) == 0 {
 		t.Fatal("expected entropy finding")
 	}
-	ignored := []byte("api_key = \"" + token + "cD0e\" // faultline:ignore\n")
+	ignored := []byte("api_key = \"" + token + "cD0e\" // scanbase:ignore\n")
 	fs := ScanFile("a.go", ignored)
 	if len(fs) == 0 || fs[0].Tier != finding.TierSuppressed {
 		t.Fatalf("ignore should suppress, got %#v", fs)

@@ -9,9 +9,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/aditya-c7/faultline/internal/engine"
-	"github.com/aditya-c7/faultline/internal/finding"
-	"github.com/aditya-c7/faultline/internal/report"
+	"github.com/aditya-c7/scanbase/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/report"
 )
 
 type scanDone struct {
@@ -213,16 +213,16 @@ func (m Model) run(line string) (tea.Model, tea.Cmd) {
 		m.status = m.explain(cmd.Args)
 		m.detail = true
 	case "/fix":
-		m.status = m.explain(cmd.Args) + "\nconfirm apply? press enter to acknowledge; faultline will not rewrite files without a unique patch"
+		m.status = m.explain(cmd.Args) + "\nconfirm apply? press enter to acknowledge; scanbase will not rewrite files without a unique patch"
 		m.confirmFix = "pending"
 	case "/suppress":
-		m.status = "add `faultline-ignore RULE -- reason` on the finding line; rescan to record the suppression"
+		m.status = "add `scanbase-ignore RULE -- reason` on the finding line; rescan to record the suppression"
 	case "/report":
 		format := "md"
 		if len(cmd.Args) > 0 {
 			format = cmd.Args[0]
 		}
-		path := "faultline-report." + format
+		path := "scanbase-report." + format
 		if len(cmd.Args) > 1 {
 			path = cmd.Args[1]
 		}
@@ -241,7 +241,7 @@ func (m Model) run(line string) (tea.Model, tea.Cmd) {
 			m.status = "wrote " + path
 		}
 	case "/diff", "/baseline":
-		m.status = cmd.Name + " is available on `faultline scan` via --diff and --baseline"
+		m.status = cmd.Name + " is available on `scanbase scan` via --diff and --baseline"
 	default:
 		m.status = "unknown command " + cmd.Name
 	}
@@ -280,9 +280,9 @@ func (m Model) View() string {
 		return ""
 	}
 	var b strings.Builder
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81")).Render("faultline 2.0.0")
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81")).Render("scanbase 2.0.0")
 	if m.noColor {
-		title = "faultline 2.0.0"
+		title = "scanbase 2.0.0"
 	}
 	b.WriteString(title + "\n")
 	for _, p := range m.phases {

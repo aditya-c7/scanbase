@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/aditya-c7/faultline/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/engine"
 )
 
 func sample() engine.ScanResult {
@@ -34,7 +34,7 @@ func TestJSONAndMD(t *testing.T) {
 		t.Fatal(err)
 	}
 	md := buf.String()
-	for _, want := range []string{"faultline pre-audit report", "Security Grade:", "Fix First", "OWASP Top 10 (2025)", "A05:2025-Injection", "CWE-89", "Attack Surface & Trust Boundaries", "Standards Coverage Matrix"} {
+	for _, want := range []string{"scanbase pre-audit report", "Security Grade:", "Fix First", "OWASP Top 10 (2025)", "A05:2025-Injection", "CWE-89", "Attack Surface & Trust Boundaries", "Standards Coverage Matrix"} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("md missing %q\n%s", want, md)
 		}

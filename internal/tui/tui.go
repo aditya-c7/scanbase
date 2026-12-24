@@ -9,8 +9,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/aditya-c7/faultline/internal/engine"
-	"github.com/aditya-c7/faultline/internal/report"
+	"github.com/aditya-c7/scanbase/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/report"
 )
 
 type pane int
@@ -198,9 +198,9 @@ func (m *Model) refreshDetail() {
 }
 
 func (m *Model) export(format string) {
-	name := "faultline-report." + format
+	name := "scanbase-report." + format
 	if format == "sarif" {
-		name = "faultline-report.sarif"
+		name = "scanbase-report.sarif"
 	}
 	f, err := os.Create(name)
 	if err != nil {
@@ -220,7 +220,7 @@ func (m Model) View() string {
 	if m.help {
 		return helpView(m.width, m.height)
 	}
-	header := headerStyle.Render(fmt.Sprintf(" faultline  %s  risk %d/100  %d findings ", m.root, engine.RiskScore(m.all), len(m.filtered)))
+	header := headerStyle.Render(fmt.Sprintf(" scanbase  %s  risk %d/100  %d findings ", m.root, engine.RiskScore(m.all), len(m.filtered)))
 	counts := engine.Counts(m.filtered)
 	sum := fmt.Sprintf(" CRIT %d   HIGH %d   MED %d   LOW %d    filter sev>=%s  cat=%s  /%s",
 		counts[engine.SeverityCritical], counts[engine.SeverityHigh], counts[engine.SeverityMedium], counts[engine.SeverityLow],
@@ -347,7 +347,7 @@ func highlightSource(f engine.Finding, root string) string {
 
 func helpView(w, h int) string {
 	s := `
-  faultline tui
+  scanbase tui
 
   j/k, arrows   move
   g / G         first / last

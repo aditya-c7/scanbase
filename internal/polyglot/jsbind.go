@@ -4,7 +4,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/lex"
+	"github.com/aditya-c7/scanbase/internal/lex"
 )
 
 // JSBindings maps local identifiers to child_process exports.

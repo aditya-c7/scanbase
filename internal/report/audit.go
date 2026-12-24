@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/engine"
 )
 
 // Domain is a security area used in the executive breakdown.

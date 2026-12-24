@@ -5,7 +5,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/aditya-c7/faultline/internal/engine"
+	"github.com/aditya-c7/scanbase/internal/engine"
 )
 
 func TestNavigationAndFilter(t *testing.T) {

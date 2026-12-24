@@ -5,8 +5,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/aditya-c7/faultline/internal/finding"
-	"github.com/aditya-c7/faultline/internal/lex"
+	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/lex"
 )
 
 // Analyze dispatches to language-specific scanners.
