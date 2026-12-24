@@ -372,6 +372,32 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 			if arg != "" && recv != "" && !e.isTainted(recv, sc) {
 				*out = append(*out, guard{arg, SanAll, pos})
 			}
+		case "test":
+			// /^[a-z]+$/.test(x) allowlists x when the pattern is fully anchored
+			// and the flags cannot widen the match.
+			if recv != "" {
+				return
+			}
+			lit := ""
+			if callee.Kid(0) != nil {
+				lit = callee.Kid(0).Text
+			}
+			argName := rootName(c.Kid(1))
+			if argName == "" {
+				return
+			}
+			shell, pathOK := regexGuard(lit)
+			san := San(0)
+			if shell {
+				san |= SanShell
+			}
+			if pathOK {
+				san |= SanPath
+			}
+			if san != 0 {
+				*out = append(*out, guard{argName, san, pos})
+			}
+			return
 		case "startsWith", "startswith":
 			if recv == "" {
 				return

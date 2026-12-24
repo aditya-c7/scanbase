@@ -200,6 +200,15 @@ func isCVE(f finding.Finding) bool {
 		f.Reachability == finding.ReachReachable // KEV alone is not enough: the code must use it
 }
 
+func importOnlyCVE(f finding.Finding) bool {
+	for _, e := range f.Evidence {
+		if strings.Contains(e, "imported by prod code") {
+			return true
+		}
+	}
+	return strings.Contains(f.Description, "imported")
+}
+
 func (b *builder) reachableCVE() {
 	done := map[string]bool{}
 	for _, f := range b.fs {
@@ -207,7 +216,7 @@ func (b *builder) reachableCVE() {
 			continue
 		}
 		x, ok := b.surf.Exposure(f.File)
-		p := b.surf.Projects.Of(f.File)
+		p := b.surf.Service(f.File)
 		if !ok || done[p] {
 			continue
 		}
@@ -216,8 +225,11 @@ func (b *builder) reachableCVE() {
 		if strong {
 			sev = finding.SeverityCritical
 		}
+		if importOnlyCVE(f) {
+			sev, strong = finding.SeverityHigh, false
+		}
 		b.emit("combo.public-reachable-cve", "Public app ships a reachable critical or high CVE",
-			"The exposed service depends on "+f.Title+".", "CWE-1395", "Upgrade the dependency.", "same project "+p,
+			"The exposed service depends on "+f.Title+".", "CWE-1395", "Upgrade the dependency.", "same service "+p,
 			sev, strong, f, snode("exposure", x), fnode("vulnerability", f))
 	}
 }
@@ -408,18 +420,18 @@ func (b *builder) routeRules() {
 				}
 			}
 		}
-		if f.Category != finding.CatJWT || jwtDone[b.surf.Projects.Of(f.File)] {
+		if f.Category != finding.CatJWT || jwtDone[b.surf.Service(f.File)] {
 			continue
 		}
 		for _, e := range b.publicEntries() {
 			d := strings.ToLower(e.Path)
-			if b.surf.Projects.Of(e.File) == b.surf.Projects.Of(f.File) && (strings.Contains(d, "login") || strings.Contains(d, "auth") || strings.Contains(d, "session") || strings.Contains(d, "token")) {
+			if b.surf.Service(e.File) == b.surf.Service(f.File) && (strings.Contains(d, "login") || strings.Contains(d, "auth") || strings.Contains(d, "session") || strings.Contains(d, "token")) {
 				sev := finding.SeverityHigh
 				if strings.Contains(f.RuleID, "alg-none") || strings.Contains(f.RuleID, "unverified") {
 					sev = finding.SeverityCritical
 				}
-				jwtDone[b.surf.Projects.Of(f.File)] = true
-				b.emit("combo.weak-jwt-auth", "Forgeable tokens behind a public auth route", f.Title+".", "CWE-347", "Use a secret from the environment and verify signatures.", "same project", sev, confirmed(f), f, snode("entry", e), fnode("weakness", f))
+				jwtDone[b.surf.Service(f.File)] = true
+				b.emit("combo.weak-jwt-auth", "Forgeable tokens behind a public auth route", f.Title+".", "CWE-347", "Use a secret from the environment and verify signatures.", "same service", sev, confirmed(f), f, snode("entry", e), fnode("weakness", f))
 				break
 			}
 		}

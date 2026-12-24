@@ -181,16 +181,21 @@ func Build(files []File) Graph {
 			if name == "" {
 				return
 			}
-			m := g.imports[role][eco]
+			line := 1 + strings.Count(src[:off], "\n")
+			useRole := role
+			if useRole == RoleProd && DevOnlyLine(f.Rel, f.Lines, line) {
+				useRole = RoleBuild
+			}
+			m := g.imports[useRole][eco]
 			if m == nil {
 				m = map[string]ref{}
-				g.imports[role][eco] = m
+				g.imports[useRole][eco] = m
 			}
 			if _, ok := m[name]; ok {
 				return
 			}
-			m[name] = ref{f.Rel, 1 + strings.Count(src[:off], "\n")}
-			if role == RoleProd {
+			m[name] = ref{f.Rel, line}
+			if useRole == RoleProd {
 				g.Prod[name] = append(g.Prod[name], f.Rel)
 			} else {
 				g.Dev[name] = append(g.Dev[name], f.Rel)
