@@ -11,6 +11,7 @@ import (
 	"github.com/aditya-c7/scanbase/internal/codeframe"
 	"github.com/aditya-c7/scanbase/internal/engine"
 	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 // Version is the scanbase release.
@@ -151,26 +152,43 @@ func DiffLine(res engine.ScanResult) string {
 func Summary(res engine.ScanResult) string {
 	a := BuildAudit(res)
 	t := tiers(res.Findings)
-	return fmt.Sprintf("grade=%s  confirmed=%d likely=%d review=%d suppressed=%d  files=%d  findings=%d  risk=%d/100  %s",
-		a.Grade, t.confirmed, t.likely, t.review, t.suppressed, res.Files, len(res.Findings), a.Risk, res.Duration.Round(time.Millisecond))
+	return fmt.Sprintf("Grade %s  risk %d/100  confirmed %d  likely %d  review %d  suppressed %d  files %d  findings %d  %s",
+		a.Grade, a.Risk, t.confirmed, t.likely, t.review, t.suppressed, res.Files, len(res.Findings), res.Duration.Round(time.Millisecond))
 }
 
 func writeText(w io.Writer, res engine.ScanResult, o Options) error {
 	var b strings.Builder
 	p := func(code, s string) string { return paint(o.Color, code, s) }
 	a := BuildAudit(res)
-	fmt.Fprintln(&b, p("1;36", "scanbase "+Version+"  "+codeframe.Clean(res.Root)))
-	fmt.Fprintln(&b, "  "+Summary(res))
+	width := o.Width
+	if width <= 0 {
+		width = 100
+	}
+	fmt.Fprintf(&b, "%s %s  %s\n", p(ui.Bold, "Scanbase"), p(ui.Muted, Version), p(ui.Muted, codeframe.Clean(res.Root)))
+	summary := Summary(res)
+	if i := strings.Index(summary, "  suppressed "); i >= 0 && width < 120 {
+		// Narrow terminals keep the grade line short.
+		t := tiers(res.Findings)
+		summary = fmt.Sprintf("Grade %s  risk %d/100  confirmed %d  likely %d  review %d  files %d  %s",
+			a.Grade, a.Risk, t.confirmed, t.likely, t.review, res.Files, res.Duration.Round(time.Millisecond))
+	}
+	fmt.Fprintln(&b, "  "+summary)
+	count := func(code, name string, n int) string {
+		if n == 0 {
+			code = ui.Muted
+		}
+		return p(code, fmt.Sprintf("%s %d", name, n))
+	}
 	fmt.Fprintf(&b, "  %s  %s  %s  %s\n",
-		p("1;35", fmt.Sprintf("CRIT %d", a.Counts[engine.SeverityCritical])),
-		p("1;31", fmt.Sprintf("HIGH %d", a.Counts[engine.SeverityHigh])),
-		p("1;33", fmt.Sprintf("MED %d", a.Counts[engine.SeverityMedium])),
-		p("1;34", fmt.Sprintf("LOW %d", a.Counts[engine.SeverityLow])))
+		count("1;"+ui.Red, "CRIT", a.Counts[engine.SeverityCritical]),
+		count(ui.Red, "HIGH", a.Counts[engine.SeverityHigh]),
+		count(ui.Amber, "MED", a.Counts[engine.SeverityMedium]),
+		count(ui.Muted, "LOW", a.Counts[engine.SeverityLow]))
 	if d := DiffLine(res); d != "" {
 		fmt.Fprintln(&b, "  "+d)
 	}
 	for _, warn := range res.Warnings {
-		fmt.Fprintln(&b, p("33", "warning: "+codeframe.Clean(warn)))
+		fmt.Fprintln(&b, p(ui.Amber, "warning: "+codeframe.Clean(warn)))
 	}
 	b.WriteByte('\n')
 
@@ -190,37 +208,42 @@ func writeText(w io.Writer, res engine.ScanResult, o Options) error {
 	}
 	src := sources(res)
 	done := map[string]bool{}
-	explained := map[string]bool{}
+	inFrame := true // the header block already ends with a blank line
 	for _, f := range shown {
 		k := key(f)
 		if done[k] && !o.Verbose {
 			continue
 		}
 		done[k] = true
+		opts := codeframe.Options{Color: o.Color, Width: o.Width, Context: contextLines(o), Compact: !o.Verbose}
 		// Lower severities stay on one line so the serious frames stand out.
 		if !o.Verbose && f.Severity.Rank() < engine.SeverityHigh.Rank() {
-			line := fmt.Sprintf("%s  %s  %s:%d  %s", strings.ToUpper(string(f.Severity)), f.RuleID, f.File, f.Line, codeframe.Redact(f.Title))
+			extra := ""
 			if n := len(repeats[k]); n > 1 {
-				line += fmt.Sprintf("  (+%d more)", n-1)
+				extra = fmt.Sprintf("(+%d more)", n-1)
 			}
-			fmt.Fprintln(&b, codeframe.Clean(line))
+			fmt.Fprintln(&b, codeframe.Header(f, src, opts, extra))
+			inFrame = false
 			continue
 		}
-		b.WriteString(codeframe.Render(f, src, codeframe.Options{Color: o.Color, Width: o.Width, Context: contextLines(o), Compact: !o.Verbose, NoWhy: explained[f.RuleID] && !o.Verbose}))
-		explained[f.RuleID] = true
+		if !inFrame {
+			b.WriteByte('\n')
+			inFrame = true
+		}
+		b.WriteString(codeframe.Render(f, src, opts))
 		if lines := repeats[k]; len(lines) > 1 && !o.Verbose {
-			fmt.Fprintf(&b, "  = also: same rule at line %s (--verbose to expand)\n", strings.Join(lines[1:], ", "))
+			fmt.Fprintf(&b, "  also: same rule at line %s (--verbose to expand)\n", strings.Join(lines[1:], ", "))
 		}
 		b.WriteByte('\n')
 	}
 	if len(shown) == 0 {
-		fmt.Fprintln(&b, p("32", "no findings to show"))
+		fmt.Fprintln(&b, p(ui.Green, "no findings to show"))
 	}
 	if hidden > 0 {
 		fmt.Fprintf(&b, "%d review-tier findings hidden (--show-review)\n", hidden)
 	}
 	if len(shown) > 0 {
-		fmt.Fprintln(&b, "next: scanbase fix (preview safe fixes)  |  scanbase explain <rule>")
+		fmt.Fprintln(&b, "\n"+p(ui.Muted, "next: ")+p(ui.Accent, "scanbase fix")+p(ui.Muted, " (preview safe fixes)  |  ")+p(ui.Accent, "scanbase explain <rule>"))
 	}
 	_, err := io.WriteString(w, noDash.Replace(b.String()))
 	return err

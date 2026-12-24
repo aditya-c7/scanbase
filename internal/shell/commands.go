@@ -13,6 +13,7 @@ import (
 	"github.com/aditya-c7/scanbase/internal/engine"
 	"github.com/aditya-c7/scanbase/internal/fix"
 	"github.com/aditya-c7/scanbase/internal/report"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 // find resolves a list number, fingerprint prefix or rule id.
@@ -166,7 +167,7 @@ func (m Model) run(line string) (tea.Model, tea.Cmd) {
 			return say("usage: /explain <n|rule>")
 		}
 		if f, ok := m.find(arg(0)); ok {
-			return say("%s", m.frame(f))
+			return say("%s", m.frame(f, false))
 		}
 		if text, ok := codeframe.Explain(arg(0)); ok {
 			return say("%s", text)
@@ -256,7 +257,7 @@ func (m Model) fix(args []string) string {
 		}
 	}
 	if !apply {
-		text := plan.Render(10)
+		text := ui.ColorDiff(!m.noColor, plan.Render(10))
 		if plan.Patches() > 0 {
 			text += "preview only. /fix apply " + id + " writes the safe fixes"
 		}

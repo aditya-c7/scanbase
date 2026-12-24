@@ -396,25 +396,25 @@ func Run(res engine.ScanResult) error {
 }
 
 var (
-	headerStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("24")).Padding(0, 1)
+	headerStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("230")).Background(lipgloss.Color("25")).Padding(0, 1)
 	sumStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	listStyle     = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("238"))
 	detailStyle   = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("238")).Padding(0, 1)
-	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("81")).Bold(true)
+	selectedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("69")).Bold(true)
 	footerStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	toastStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("16")).Background(lipgloss.Color("114"))
-	helpStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2).BorderForeground(lipgloss.Color("81"))
+	helpStyle     = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).Padding(1, 2).BorderForeground(lipgloss.Color("69"))
 )
 
 func sevStyle(s engine.Severity) lipgloss.Style {
 	switch s {
 	case engine.SeverityCritical:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("201"))
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 	case engine.SeverityHigh:
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
 	case engine.SeverityMedium:
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("221"))
 	default:
-		return lipgloss.NewStyle().Foreground(lipgloss.Color("75"))
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("247"))
 	}
 }

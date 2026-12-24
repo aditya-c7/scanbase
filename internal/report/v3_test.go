@@ -95,7 +95,7 @@ func TestHTMLSelfContainedAndFilterable(t *testing.T) {
 func TestTextGroupsAndHidesReview(t *testing.T) {
 	res := v3Sample()
 	out := render(t, "text", res)
-	if !strings.Contains(out, "same rule at line 3") || !strings.Contains(out, "-->") || !strings.Contains(out, "^") {
+	if !strings.Contains(out, "same rule at line 3") || !strings.Contains(out, "a.go:") || !strings.Contains(out, "^") {
 		t.Fatal(out)
 	}
 	res.Findings[0].Tier, res.Findings[1].Tier = "review", "review"
