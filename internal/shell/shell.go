@@ -16,6 +16,7 @@ import (
 	"github.com/aditya-c7/scanbase/internal/engine"
 	"github.com/aditya-c7/scanbase/internal/finding"
 	"github.com/aditya-c7/scanbase/internal/report"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 type scanDone struct {
@@ -57,6 +58,9 @@ type Model struct {
 func newModel(root string) Model {
 	ti := textinput.New()
 	ti.Placeholder = "/help"
+	if os.Getenv("NO_COLOR") == "" {
+		ti.PromptStyle = ti.PromptStyle.Foreground(lipgloss.Color("69"))
+	}
 	ti.Prompt = "> "
 	ti.Focus()
 	ti.CharLimit = 240
@@ -68,6 +72,7 @@ func newModel(root string) Model {
 func Run(root string) error {
 	m := newModel(root)
 	m.beginScan()
+	fmt.Println(ui.Welcome{Version: report.Version, Color: !m.noColor, Width: ui.Width(os.Stdout), Shell: true}.Render())
 	_, err := tea.NewProgram(m).Run()
 	return err
 }
@@ -154,9 +159,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cursor = 0
 		m.status = summary(msg.res)
 		var b strings.Builder
-		for _, p := range msg.res.Phases {
-			b.WriteString("  ok  " + p + "\n")
-		}
 		b.WriteString(m.status)
 		if d := report.DiffLine(msg.res); d != "" {
 			b.WriteString("\n" + d)
@@ -164,7 +166,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, w := range msg.res.Warnings {
 			b.WriteString("\nwarning: " + codeframe.Clean(w))
 		}
-		return m, m.print(b.String())
+		cmd := m.print(b.String())
+		m.status = "enter opens the selected finding, /help lists commands"
+		return m, cmd
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "ctrl+c":
@@ -204,7 +208,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.menu = nil
 			if line == "" {
 				if f, ok := m.at(m.cursor); ok {
-					return m, m.print(m.frame(f))
+					return m, m.print(m.frame(f, true))
 				}
 				return m, nil
 			}
@@ -271,14 +275,22 @@ func (m Model) at(i int) (engine.Finding, bool) {
 	return vis[i], true
 }
 
-func (m Model) frame(f engine.Finding) string {
+func (m Model) frame(f engine.Finding, compact bool) string {
 	src := codeframe.NewFiles(m.res.Root, m.res.Sources, m.res.Findings)
-	return codeframe.Render(f, src, codeframe.Options{Color: !m.noColor, Width: m.width})
+	return codeframe.Render(f, src, codeframe.Options{Color: !m.noColor, Width: m.width, Compact: compact})
 }
 
 func (m Model) row(i int, f engine.Finding) string {
-	line := fmt.Sprintf("%3d  %-8s %-22s %s:%d  %s", i+1, f.Severity, f.RuleID, f.File, f.Line, f.Title)
-	return runewidth.Truncate(codeframe.Clean(codeframe.Redact(line)), max(20, m.width-3), "...")
+	wide := 22
+	for _, v := range m.visible() {
+		wide = max(wide, min(30, len(v.RuleID)))
+	}
+	line := fmt.Sprintf("%3d  %-8s %-*s %s:%d  %s", i+1, f.Severity, wide, f.RuleID, f.File, f.Line, f.Title)
+	line = runewidth.Truncate(codeframe.Clean(codeframe.Redact(line)), max(20, m.width-3), "...")
+	if word := fmt.Sprintf("%-8s", f.Severity); !m.noColor {
+		line = strings.Replace(line, word, ui.Paint(true, codeframe.SeverityColor(f.Severity), word), 1)
+	}
+	return line
 }
 
 func (m Model) rows(fs []engine.Finding) string {
@@ -297,11 +309,7 @@ func (m Model) View() string {
 		return ""
 	}
 	var b strings.Builder
-	title := "scanbase " + report.Version
-	if !m.noColor {
-		title = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("81")).Render(title)
-	}
-	b.WriteString(title + "  " + runewidth.Truncate(codeframe.Clean(m.status), max(20, m.width-18), "...") + "\n")
+	b.WriteString(ui.Paint(!m.noColor, ui.Muted, runewidth.Truncate(codeframe.Clean(m.status), max(20, m.width-1), "...")) + "\n")
 	if m.scanning && m.live != nil {
 		secs := time.Since(m.started).Seconds()
 		done := m.live.Files.Load()
@@ -313,7 +321,7 @@ func (m Model) View() string {
 		for i := start; i < len(vis) && i < start+limit; i++ {
 			mark := "  "
 			if i == m.cursor {
-				mark = "> "
+				mark = ui.Paint(!m.noColor, ui.Accent, "> ")
 			}
 			b.WriteString(mark + m.row(i, vis[i]) + "\n")
 		}
@@ -334,6 +342,14 @@ func (m Model) View() string {
 		}
 	}
 	return b.String()
+}
+
+// check is the pass marker, ASCII without color.
+func (m Model) check() string {
+	if m.noColor {
+		return "ok"
+	}
+	return "✓"
 }
 
 func summary(res engine.ScanResult) string { return report.Summary(res) }

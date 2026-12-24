@@ -16,6 +16,7 @@ import (
 	"github.com/aditya-c7/scanbase/internal/report"
 	"github.com/aditya-c7/scanbase/internal/shell"
 	"github.com/aditya-c7/scanbase/internal/tui"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 // Exit codes.
@@ -157,6 +158,8 @@ func colorEnabled(mode string, toFile bool) bool {
 	return isTTY()
 }
 
+func validColor(mode string) bool { return mode == "auto" || mode == "always" || mode == "never" }
+
 func loadConfig(root string) (engine.Config, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
@@ -204,7 +207,7 @@ func cmdScan(args []string, interactive bool) int {
 	if !report.ValidFormat(*format) {
 		return usage("unknown --format %q", *format)
 	}
-	if *color != "auto" && *color != "always" && *color != "never" {
+	if !validColor(*color) {
 		return usage("--color must be auto, always or never")
 	}
 	if *staged && *diff != "" {
@@ -261,7 +264,11 @@ func cmdScan(args []string, interactive bool) int {
 			return fail("tui", err)
 		}
 	default:
-		ro := report.Options{Color: colorEnabled(*color, output != ""), ShowReview: *showReview || cfg.ShowReview, Verbose: *verbose}
+		width := 100
+		if output == "" {
+			width = ui.Width(os.Stdout)
+		}
+		ro := report.Options{Width: width, Color: colorEnabled(*color, output != ""), ShowReview: *showReview || cfg.ShowReview, Verbose: *verbose}
 		var buf bytes.Buffer
 		if err := report.WriteOptions(&buf, *format, res, ro); err != nil {
 			return fail("report", err)
@@ -308,11 +315,16 @@ func cmdDemo(args []string) int {
 	fs := flag.NewFlagSet("demo", flag.ContinueOnError)
 	format := fs.String("format", "text", "output format")
 	interactive := fs.Bool("tui", false, "open the TUI after scanning the demo repo")
+	color := fs.String("color", "auto", "auto|always|never")
 	if _, code, ok := parse(fs, args); !ok {
 		return code
 	}
 	if !report.ValidFormat(*format) {
 		fmt.Fprintf(stderr, "unknown --format %q\n", *format)
+		return exitUsage
+	}
+	if !validColor(*color) {
+		fmt.Fprintln(stderr, "--color must be auto, always or never")
 		return exitUsage
 	}
 	dir, err := demo.Materialize()
@@ -331,7 +343,7 @@ func cmdDemo(args []string) int {
 		}
 		return exitOK
 	}
-	if err := report.Write(stdout, *format, res, colorEnabled("auto", false)); err != nil {
+	if err := report.WriteOptions(stdout, *format, res, report.Options{Color: colorEnabled(*color, false), ShowReview: true, Width: ui.Width(os.Stdout)}); err != nil {
 		return fail("report", err)
 	}
 	return exitOK
@@ -354,8 +366,8 @@ func stdinTTY() bool {
 }
 
 func printUsage() {
-	fmt.Fprint(stderr, `scanbase: static bug and vulnerability hunter
-
+	fmt.Fprint(stderr, ui.Welcome{Version: report.Version, Color: helpColor(), Width: ui.Width(os.Stderr)}.Render())
+	fmt.Fprint(stderr, `
 Usage:
   scanbase                          interactive shell when run in a terminal
   scanbase shell [path]
@@ -365,7 +377,7 @@ Usage:
   scanbase baseline create|compare [path] [--file F]
   scanbase init [path] [--force] [--with-baseline] [--ci=false]
   scanbase explain <rule>
-  scanbase demo [--format F] [--tui]
+  scanbase demo [--format F] [--tui] [--color auto|always|never]
   scanbase sbom [path] [--output file] [--stable] [--exclude-dev]
   scanbase version
 
@@ -398,7 +410,17 @@ Fix flags:
   --diff REF, --staged  only what diff mode reports
   --no-backup
   --check               exit 1 if a safe fix is available
+  --color auto|always|never
 
 Exit codes: 0 pass, 1 policy failed, 2 usage or config error, 3 scan error
 `)
+}
+
+// helpColor decides color for help text, which goes to stderr.
+func helpColor() bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	fi, err := os.Stderr.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }

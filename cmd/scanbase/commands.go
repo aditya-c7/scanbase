@@ -11,6 +11,7 @@ import (
 	"github.com/aditya-c7/scanbase/internal/engine"
 	"github.com/aditya-c7/scanbase/internal/fix"
 	"github.com/aditya-c7/scanbase/internal/gitdiff"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 type list []string
@@ -30,6 +31,7 @@ func cmdFix(args []string) int {
 	staged := fs.Bool("staged", false, "only fix findings introduced by staged changes")
 	noBackup := fs.Bool("no-backup", false, "do not back up changed files")
 	check := fs.Bool("check", false, "exit 1 if a safe fix is available")
+	color := fs.String("color", "auto", "auto|always|never")
 	pos, code, ok := parse(fs, args)
 	if !ok {
 		return code
@@ -41,6 +43,9 @@ func cmdFix(args []string) int {
 	dryRunOff := false
 	fs.Visit(func(f *flag.Flag) { dryRunOff = dryRunOff || (f.Name == "dry-run" && f.Value.String() == "false") })
 	switch {
+	case !validColor(*color):
+		fmt.Fprintln(stderr, "--color must be auto, always or never")
+		return exitUsage
 	case *apply && *check:
 		fmt.Fprintln(stderr, "use either --apply or --check")
 		return exitUsage
@@ -81,7 +86,7 @@ func cmdFix(args []string) int {
 	if err != nil {
 		return fail("fix", err)
 	}
-	fmt.Fprint(stdout, plan.Render(20))
+	fmt.Fprint(stdout, ui.ColorDiff(colorEnabled(*color, false), plan.Render(20)))
 	switch {
 	case *check:
 		if plan.Patches() > 0 {

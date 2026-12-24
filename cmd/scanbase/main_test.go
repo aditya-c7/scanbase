@@ -229,3 +229,22 @@ func TestDiffAndStaged(t *testing.T) {
 		t.Fatal("unknown ref should exit 3")
 	}
 }
+
+func TestColorFlagOnDemoAndFix(t *testing.T) {
+	for _, cmd := range []string{"demo", "fix"} {
+		if code, _, _ := cli(t, cmd, "--color", "bogus"); code != exitUsage {
+			t.Fatalf("%s accepted a bad --color: %d", cmd, code)
+		}
+	}
+	if _, out, _ := cli(t, "demo", "--color", "always"); !strings.Contains(out, "\x1b[") {
+		t.Fatal("demo not colored")
+	}
+	if _, out, _ := cli(t, "demo", "--color", "never"); strings.Contains(out, "\x1b[") {
+		t.Fatal("demo colored")
+	}
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "main.go"), "package main\n\nimport \"crypto/tls\"\n\nvar A = &tls.Config{InsecureSkipVerify: true}\n")
+	if _, out, _ := cli(t, "fix", "--color", "always", dir); !strings.Contains(out, "\x1b[38;5;71m+var A") || !strings.Contains(out, "\x1b[38;5;203m-var A") {
+		t.Fatalf("diff not colored: %q", out)
+	}
+}
