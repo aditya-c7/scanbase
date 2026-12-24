@@ -24,8 +24,8 @@ Every finding carries concrete evidence, a confidence tier (`confirmed`, `likely
 ## Install & run
 
 ```bash
-git clone https://github.com/aditya-c7/faultline.git
-cd faultline
+git clone https://github.com/aditya-c7/sec-audit.git
+cd sec-audit
 go build -o faultline ./cmd/faultline
 ```
 
