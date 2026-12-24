@@ -50,18 +50,34 @@ func lineInDevGuard(code string, line int) bool {
 	lines := strings.Split(code, "\n")
 	depth := 0
 	devDepth := []int{}
+	nextOnly := false
 	for i, l := range lines {
 		trim := strings.TrimSpace(l)
+		sameLine := false
 		if loc := reIfHead.FindStringIndex(l); loc != nil {
 			cond, ok := parenBody(l[loc[1]-1:])
 			if ok && isDevCondition(cond) && !strings.Contains(cond, "||") {
-				devDepth = append(devDepth, depth)
-			} else if ok && strings.Contains(cond, "||") && reDevCond.MatchString(cond) {
-				// || makes the guard unknown: do not treat as dev-only
+				rest := ""
+				if body, ok := parenBody(l[loc[1]-1:]); ok {
+					if idx := strings.Index(l, body); idx >= 0 {
+						rest = strings.TrimSpace(l[idx+len(body)+1:])
+					}
+				}
+				switch {
+				case strings.Contains(l, "{"):
+					devDepth = append(devDepth, depth)
+				case rest != "":
+					sameLine = true
+				default:
+					nextOnly = true
+				}
 			}
 		}
 		if i+1 == line {
-			return len(devDepth) > 0
+			return len(devDepth) > 0 || sameLine || nextOnly
+		}
+		if nextOnly && trim != "" && !strings.HasPrefix(trim, "if ") {
+			nextOnly = false
 		}
 		depth += strings.Count(l, "{") - strings.Count(l, "}")
 		if strings.HasPrefix(trim, "}") || strings.Contains(l, "}") {
@@ -113,7 +129,9 @@ func isDevCondition(cond string) bool {
 	dev := false
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
-		p = strings.TrimPrefix(p, "!")
+		if strings.HasPrefix(p, "!") && !strings.HasPrefix(p, "!=") {
+			continue
+		}
 		if reDevCond.MatchString(p) {
 			dev = true
 			continue

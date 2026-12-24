@@ -26,7 +26,10 @@ func Analyze(rel string, src []byte) []finding.Finding {
 	if !reDecode.MatchString(text) {
 		return nil
 	}
-	if reVerify.MatchString(text) {
+	if ext == ".py" && !pythonDecodeUnverified(text) {
+		return nil
+	}
+	if ext != ".py" && reVerify.MatchString(text) {
 		return nil
 	}
 	if !reUse.MatchString(text) {
@@ -51,4 +54,18 @@ func Analyze(rel string, src []byte) []finding.Finding {
 		Evidence:    []string{"jwt.decode claims used without verify"},
 		Remediation: "Verify the signature with a pinned algorithm before trusting claims.",
 	}}
+}
+
+// pythonDecodeUnverified reports PyJWT decode calls that skip signature checks.
+// jwt.decode(token, key, algorithms=[...]) verifies; a missing key or
+// verify=False does not.
+func pythonDecodeUnverified(text string) bool {
+	if regexp.MustCompile(`(?i)jwt\.decode\s*\([^)]*verify\s*=\s*False`).MatchString(text) {
+		return true
+	}
+	if regexp.MustCompile(`(?i)jwt\.decode\s*\([^)]*options\s*=\s*\{[^}]*verify[^}]*False`).MatchString(text) {
+		return true
+	}
+	// One-argument decode reads claims without a key.
+	return regexp.MustCompile(`jwt\.decode\s*\(\s*[^,\n)]+\s*\)`).MatchString(text)
 }

@@ -257,7 +257,9 @@ func skipDir(name, rel string, gi gitignore, respect bool, tracked map[string]bo
 		return true
 	}
 	if tracked == nil {
-		return true
+		// Materialized snapshots and non-git trees have no index. Every file
+		// present was written deliberately, so generated directory names stay visible.
+		return false
 	}
 	prefix := rel + "/"
 	for p := range tracked {

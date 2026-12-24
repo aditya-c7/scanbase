@@ -17,9 +17,23 @@ func DiffKey(f Finding) string {
 		return strings.Join([]string{"osv", f.RuleID, pkg, filepath.ToSlash(f.File)}, "|")
 	}
 	snip := strings.Join(strings.Fields(f.Snippet), " ")
-	// Tier is part of the key so removing a sanitizer that upgrades review to
-	// confirmed is reported as a new gate failure.
-	return f.RuleID + "|" + filepath.ToSlash(f.File) + "|" + snip + "|" + f.EnclosingSymbol + "|" + string(f.Tier) + "|" + string(f.Severity)
+	// Tier is intentionally omitted: adding or keeping an inline ignore must
+	// not make a pre-existing finding look new. Severity stays so a real
+	// upgrade still fails the gate.
+	return f.RuleID + "|" + filepath.ToSlash(f.File) + "|" + snip + "|" + f.EnclosingSymbol + "|" + string(f.Severity)
+}
+
+func findingRank(f Finding) int {
+	r := f.Severity.Rank() * 10
+	switch f.Tier {
+	case finding.TierConfirmed, "":
+		r += 3
+	case finding.TierLikely:
+		r += 2
+	case finding.TierReview:
+		r += 1
+	}
+	return r
 }
 
 func osvPackage(f Finding) string {
@@ -42,12 +56,12 @@ func NewFindings(base, head []Finding, renames map[string]string) []Finding {
 		mapped[filepath.ToSlash(old)] = filepath.ToSlash(neu)
 	}
 	counts := map[string]int{}
-	baseSupp := map[string]int{}
+	baseRank := map[string]int{}
 	for _, f := range base {
 		k := DiffKey(renameFinding(f, mapped))
 		counts[k]++
-		if f.Tier == finding.TierSuppressed {
-			baseSupp[k]++
+		if findingRank(unsuppressed(f)) > baseRank[k] {
+			baseRank[k] = findingRank(unsuppressed(f))
 		}
 	}
 	var out []Finding
@@ -55,34 +69,34 @@ func NewFindings(base, head []Finding, renames map[string]string) []Finding {
 		k := DiffKey(f)
 		if counts[k] > 0 {
 			counts[k]--
-			if f.Tier == finding.TierSuppressed {
-				if baseSupp[k] > 0 {
-					baseSupp[k]--
-					out = append(out, f)
-				} else {
-					// A suppression that was not on this exact finding in base
-					// must not hide a new issue.
-					f.Tier = ""
-					f.SuppressedReason = ""
-					finding.AssignTier(&f)
-					out = append(out, f)
-				}
+			worsened := findingRank(unsuppressed(f)) > baseRank[k]
+			if !worsened {
+				// Same finding as base, including one that stayed or became suppressed.
+				continue
 			}
+			if f.Tier == finding.TierSuppressed {
+				f = unsuppressed(f)
+			}
+			out = append(out, f)
 			continue
 		}
 		if f.Tier == finding.TierSuppressed {
-			if baseSupp[k] > 0 {
-				baseSupp[k]--
-				out = append(out, f)
-				continue
-			}
-			f.Tier = ""
-			f.SuppressedReason = ""
-			finding.AssignTier(&f)
+			// A new sink cannot hide behind an ignore that was not on this finding in base.
+			f = unsuppressed(f)
 		}
 		out = append(out, f)
 	}
 	return out
+}
+
+func unsuppressed(f Finding) Finding {
+	if f.Tier != finding.TierSuppressed {
+		return f
+	}
+	f.Tier = ""
+	f.SuppressedReason = ""
+	finding.AssignTier(&f)
+	return f
 }
 
 func detectContentRenames(baseDir, headDir string, base, head ScanResult, renames map[string]string) {

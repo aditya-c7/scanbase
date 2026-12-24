@@ -14,6 +14,18 @@ func vuln(p osv.Package) finding.Finding {
 	return finding.Finding{RuleID: "osv.CVE-1", Category: finding.CatDependency, File: p.File, Snippet: p.Name + " " + p.Version, Dev: p.Dev}
 }
 
+func TestDevGuardNegationAndUnbracedIf(t *testing.T) {
+	if DevOnlyLine("a.js", strings.Split("if (!import.meta.env.DEV) {\n  require('vite')\n}\n", "\n"), 2) {
+		t.Fatal("negated DEV guard is production")
+	}
+	if DevOnlyLine("a.js", strings.Split("if (import.meta.env.DEV) console.log('dev');\nrequire('vite')\n", "\n"), 2) {
+		t.Fatal("unbraced dev if must not hide the following import")
+	}
+	if !DevOnlyLine("a.js", strings.Split("if (import.meta.env.DEV) {\n  require('vite')\n}\n", "\n"), 2) {
+		t.Fatal("braced DEV guard should hide the import")
+	}
+}
+
 func TestTransitiveRolesAndSafeImports(t *testing.T) {
 	mk := func(name string, direct bool, deps ...string) osv.Package {
 		return osv.Package{Name: name, InstallName: name, Version: "1.0.0", Ecosystem: "npm", File: "package-lock.json", Lockfile: "package-lock.json", Direct: direct, Deps: deps}

@@ -110,6 +110,15 @@ func TestAuthFailOpenBcrypt(t *testing.T) {
 	}
 }
 
+func TestPythonJWTDecodeWithKeyIsSilent(t *testing.T) {
+	res := scanDir(t, map[string]string{
+		"auth.py": "import jwt\ndef h(tok, key):\n    c = jwt.decode(tok, key, algorithms=['RS256'])\n    user_id = c['sub']\n    return user_id\n",
+	})
+	if hasRule(res, "py.jwt-decode-as-auth") {
+		t.Fatalf("PyJWT decode with a key must stay silent: %#v", res.Findings)
+	}
+}
+
 func TestJWTDecodeAsAuth(t *testing.T) {
 	bad := scanDir(t, map[string]string{
 		"auth.js": "const jwt=require('jsonwebtoken');\nfunction h(tok){\n  const c=jwt.decode(tok);\n  db.user.findUnique({where:{id:c.sub}});\n}\n",

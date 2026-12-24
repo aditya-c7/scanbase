@@ -102,6 +102,30 @@ func TestGateMovedIgnoreDoesNotHideNewSink(t *testing.T) {
 	}
 }
 
+func TestGateAddedIgnoreOnExistingFindingIsNotNew(t *testing.T) {
+	dir := initScanRepo(t)
+	writeRel(t, dir, "a.js", "const {exec}=require('child_process');\nfunction h(req){\n  exec('ls '+req.query.x);\n}\n")
+	commitAll(t, dir, "open")
+	writeRel(t, dir, "a.js", "const {exec}=require('child_process');\nfunction h(req){\n  // scanbase-ignore js.child-process -- accepted later\n  exec('ls '+req.query.x);\n}\n")
+	res, err := Scan(ScanOptions{Root: dir, DiffRef: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.RuleID == "js.child-process" {
+			t.Fatalf("suppressing a pre-existing finding must not fail the gate: %#v", res.Findings)
+		}
+	}
+}
+
+func TestUnchangedSuppressedFindingIsNotNew(t *testing.T) {
+	base := Finding{RuleID: "js.child-process", File: "a.js", Snippet: "exec('ls '+req.query.x);", EnclosingSymbol: "h", Severity: SeverityCritical, Tier: "suppressed"}
+	head := base
+	if got := NewFindings([]Finding{base}, []Finding{head}, nil); len(got) != 0 {
+		t.Fatalf("unchanged suppressed finding must not be new: %#v", got)
+	}
+}
+
 func TestGateUnrelatedIgnoreDoesNotRevealOld(t *testing.T) {
 	dir := initScanRepo(t)
 	writeRel(t, dir, "a.js", "const {exec}=require('child_process');\nfunction h(req){\n  // scanbase-ignore js.child-process -- accepted\n  exec('ls '+req.query.x);\n}\n")
@@ -174,6 +198,9 @@ func TestOversizeFileIsIncomplete(t *testing.T) {
 }
 
 func TestOfflineOSVCacheMissIsIncomplete(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("HOME", cache)
+	t.Setenv("XDG_CACHE_HOME", cache)
 	dir := t.TempDir()
 	writeRel(t, dir, "package.json", `{"dependencies":{"lodash":"4.17.4"}}`)
 	writeRel(t, dir, "package-lock.json", `{"lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"4.17.4"}},"node_modules/lodash":{"version":"4.17.4"}}}`)
@@ -212,10 +239,25 @@ func TestTrackedBinIsScanned(t *testing.T) {
 	}
 }
 
+func TestUnchangedDiffKeepsTrackedBinFindings(t *testing.T) {
+	dir := initScanRepo(t)
+	writeRel(t, dir, "bin/app.js", "const {exec}=require('child_process');\nfunction h(req){ exec('ls '+req.query.x); }\n")
+	commitAll(t, dir, "bin")
+	res, err := Scan(ScanOptions{Root: dir, DiffRef: "HEAD"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.RuleID == "js.child-process" {
+			t.Fatalf("unchanged tracked bin finding must not be new: %#v", res.Findings)
+		}
+	}
+}
+
 func TestUnchangedSymlinkIsNotNew(t *testing.T) {
 	dir := initScanRepo(t)
-	writeRel(t, dir, "lib/real.js", "console.log(1)\n")
-	if err := os.Symlink("lib/real.js", filepath.Join(dir, "link.js")); err != nil {
+	writeRel(t, dir, "z.js", "const {exec}=require('child_process');\nfunction h(req){ exec('ls '+req.query.x); }\n")
+	if err := os.Symlink("z.js", filepath.Join(dir, "a.js")); err != nil {
 		t.Skip(err)
 	}
 	commitAll(t, dir, "link")

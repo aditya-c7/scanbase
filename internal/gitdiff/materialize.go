@@ -75,7 +75,15 @@ func writeTree(repo, dest string, listing []byte, index bool) error {
 		}
 		ents = append(ents, e)
 	}
+	byRel := map[string]treeEnt{}
 	for _, e := range ents {
+		byRel[e.rel] = e
+	}
+	// Regular files first so a symlink can resolve a target that sorts later.
+	for _, e := range ents {
+		if e.symlink || e.mode == "120000" {
+			continue
+		}
 		target := filepath.Join(dest, filepath.FromSlash(e.rel))
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 			return err
@@ -88,13 +96,19 @@ func writeTree(repo, dest string, listing []byte, index bool) error {
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrDiff, err)
 		}
-		if e.symlink || e.mode == "120000" {
-			if err := writeResolvedSymlink(dest, e.rel, string(body), ents); err != nil {
-				return err
-			}
+		if err := os.WriteFile(target, body, 0o644); err != nil {
+			return err
+		}
+	}
+	for _, e := range ents {
+		if !e.symlink && e.mode != "120000" {
 			continue
 		}
-		if err := os.WriteFile(target, body, 0o644); err != nil {
+		body, err := GitBytes(repo, "cat-file", "blob", e.sha)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrDiff, err)
+		}
+		if err := writeResolvedSymlink(repo, dest, e.rel, string(body), byRel); err != nil {
 			return err
 		}
 	}
@@ -140,7 +154,7 @@ func safeRel(rel string) bool {
 
 // writeResolvedSymlink applies one rule on both sides of a differential scan:
 // in-repo regular targets are copied as file content; anything else is skipped.
-func writeResolvedSymlink(dest, rel, target string, ents []treeEnt) error {
+func writeResolvedSymlink(repo, dest, rel, target string, ents map[string]treeEnt) error {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil
@@ -149,17 +163,22 @@ func writeResolvedSymlink(dest, rel, target string, ents []treeEnt) error {
 	if path.IsAbs(target) || !safeRel(joined) {
 		return nil
 	}
-	for _, e := range ents {
-		if e.rel == joined && e.mode != "120000" && e.mode != "160000" {
-			body, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(joined)))
-			if err != nil {
-				return nil
-			}
-			out := filepath.Join(dest, filepath.FromSlash(rel))
-			return os.WriteFile(out, body, 0o644)
+	e, ok := ents[joined]
+	if !ok || e.mode == "120000" || e.mode == "160000" {
+		return nil
+	}
+	body, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(joined)))
+	if err != nil {
+		body, err = GitBytes(repo, "cat-file", "blob", e.sha)
+		if err != nil {
+			return nil
 		}
 	}
-	return nil
+	out := filepath.Join(dest, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(out, body, 0o644)
 }
 
 // ResolveWorktreeSymlink copies an in-repo regular target over a symlink path
