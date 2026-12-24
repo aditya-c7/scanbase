@@ -8,6 +8,7 @@ import (
 	"github.com/mattn/go-runewidth"
 
 	"github.com/aditya-c7/scanbase/internal/finding"
+	"github.com/aditya-c7/scanbase/internal/ui"
 )
 
 // Options controls rendering.
@@ -15,7 +16,7 @@ type Options struct {
 	Color   bool
 	Width   int  // terminal width; 0 means 100
 	Context int  // lines around the primary line; 0 means 2
-	Compact bool // one line per flow step
+	Compact bool // the short default view: at most three source lines
 	NoWhy   bool // omit "why it matters" (already shown for this rule)
 }
 
@@ -63,13 +64,13 @@ func (p painter) do(code, s string) string {
 func SeverityColor(s finding.Severity) string {
 	switch s {
 	case finding.SeverityCritical:
-		return "1;35"
+		return "1;" + ui.Red
 	case finding.SeverityHigh:
-		return "1;31"
+		return ui.Red
 	case finding.SeverityMedium:
-		return "1;33"
+		return ui.Amber
 	}
-	return "1;34"
+	return ui.Muted
 }
 
 // Clean makes untrusted text safe for a terminal: no control sequences.
@@ -132,6 +133,9 @@ func snippet(b *strings.Builder, p painter, src Source, f finding.Finding, file 
 		offset = max(0, pad-avail/4)
 	}
 	for n := from; n <= to; n++ {
+		if t, ok := src.(trimmed); ok && n != line && t.noise(file, n) {
+			continue
+		}
 		raw := lines[n-1]
 		if h, ok := src.(hider); ok && h.Hidden(file, n) {
 			raw = "[line hidden: contains a secret]"
@@ -187,9 +191,13 @@ func normalize(o Options) Options {
 	return o
 }
 
-// Render draws one finding: header, location, code frame, taint flow, why and fix.
+// Render draws one finding. Compact gives the short view; otherwise the full
+// frame with every flow step.
 func Render(f finding.Finding, src Source, o Options) string {
 	o = normalize(o)
+	if o.Compact {
+		return renderCompact(f, src, o)
+	}
 	p := painter{o.Color}
 	color := SeverityColor(f.Severity)
 	var b strings.Builder
@@ -198,7 +206,7 @@ func Render(f finding.Finding, src Source, o Options) string {
 		fmt.Fprintf(&b, "  %s", p.do("2", fmt.Sprintf("%s p%d", f.Tier, f.Priority)))
 	}
 	b.WriteByte('\n')
-	fmt.Fprintf(&b, "  %s %s\n", p.do("36", "-->"), location(f.File, f.Line, column(src, f.File, f.Line, f.Column, f.Snippet)))
+	fmt.Fprintf(&b, "  %s %s\n", p.do(ui.Accent, "-->"), location(f.File, f.Line, column(src, f.File, f.Line, f.Column, f.Snippet)))
 	snippet(&b, p, src, f, f.File, f.Line, f.Column, f.Snippet, "", color, o, o.Context)
 	if len(f.Trace) > 1 {
 		b.WriteString(Flow(f, src, o))
@@ -207,7 +215,7 @@ func Render(f finding.Finding, src Source, o Options) string {
 		if v == "" {
 			return
 		}
-		fmt.Fprintf(&b, "  %s %s\n", p.do("36", "= "+k+":"), wrap(Clean(Redact(v)), o.Width-12, strings.Repeat(" ", 10)))
+		fmt.Fprintf(&b, "  %s %s\n", p.do(ui.Accent, "= "+k+":"), wrap(Clean(Redact(v)), o.Width-12, strings.Repeat(" ", 10)))
 	}
 	if !o.NoWhy {
 		note("why", Why(f))
@@ -232,7 +240,7 @@ func Flow(f finding.Finding, src Source, o Options) string {
 	o = normalize(o)
 	p := painter{o.Color}
 	var b strings.Builder
-	fmt.Fprintf(&b, "  %s\n", p.do("36", "= flow:"))
+	fmt.Fprintf(&b, "  %s\n", p.do(ui.Accent, "= flow:"))
 	n := len(f.Trace)
 	prev := f.File
 	for i, st := range f.Trace {
@@ -243,26 +251,13 @@ func Flow(f finding.Finding, src Source, o Options) string {
 			continue
 		}
 		if st.File != prev {
-			fmt.Fprintf(&b, "  %s %s\n", p.do("36", ":::"), Clean(st.File))
+			fmt.Fprintf(&b, "  %s %s\n", p.do(ui.Accent, ":::"), Clean(st.File))
 			prev = st.File
 		}
 		fmt.Fprintf(&b, "  [%d] %-11s %s\n", i+1, st.Kind, location(st.File, st.Line, column(src, st.File, st.Line, st.Column, st.Code)))
-		color := "36"
+		color := ui.Accent
 		if st.Kind == finding.TraceSink {
 			color = SeverityColor(f.Severity)
-		}
-		if o.Compact {
-			code := st.Code
-			if code == "" && src != nil {
-				if lines := src.Lines(st.File); st.Line > 0 && st.Line <= len(lines) {
-					code = lines[st.Line-1]
-				}
-			}
-			if h, ok := src.(hider); (ok && h.Hidden(st.File, st.Line)) || IsSecret(f) {
-				code = st.Code
-			}
-			fmt.Fprintf(&b, "      %s\n", runewidth.Truncate(expand(Redact(strings.TrimSpace(code))), max(20, o.Width-6), "..."))
-			continue
 		}
 		// A secret finding prints only its redacted snippet.
 		tmp := f

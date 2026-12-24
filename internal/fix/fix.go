@@ -347,7 +347,7 @@ func (p *Plan) Render(manualLimit int) string {
 		for _, pt := range c.Patches {
 			fmt.Fprintf(&b, "[%s] %s  %s:%d", pt.Applicability, pt.RuleID, pt.File, pt.Line)
 			if pt.Note != "" {
-				fmt.Fprintf(&b, "  (note: %s)", pt.Note)
+				fmt.Fprintf(&b, "\n  note: %s", pt.Note)
 			}
 			b.WriteByte('\n')
 		}
