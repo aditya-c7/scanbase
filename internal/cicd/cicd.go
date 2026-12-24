@@ -466,16 +466,14 @@ func (w *workflow) pinning(uses string, line int, job string, hasSecrets bool, l
 		}
 		return
 	}
+	if w.compromised(uses, line, job) {
+		return
+	}
 	action, ref, ok := strings.Cut(uses, "@")
 	if !ok || reSHA.MatchString(ref) {
 		return
 	}
 	owner, _, _ := strings.Cut(strings.ToLower(action), "/")
-	lower := strings.ToLower(action)
-	if lower == "tj-actions/changed-files" || owner == "reviewdog" {
-		w.add(line, job, "gha.known-compromised-action", finding.SeverityHigh, finding.ConfidenceMedium, "CWE-506", "Action with a known tag compromise, not pinned", uses+" belongs to a project whose tags were moved to malicious commits in March 2025.", "Pin to a verified commit SHA or replace it.")
-		return
-	}
 	branch := ref == "main" || ref == "master" || ref == "develop" || ref == "head" || ref == "HEAD"
 	third := !trustedOwners[owner]
 	if third && (branch || w.privileged != "" || hasSecrets) {

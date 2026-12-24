@@ -402,7 +402,7 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 			if recv == "" {
 				return
 			}
-			san := SanPath
+			san := San(0)
 			if a := c.Kid(1); a != nil && a.Kind == KString {
 				if FixedHostPrefix(a.Text) {
 					san |= SanSSRF | SanRedirect
@@ -410,6 +410,14 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 				if a.Text == "/" {
 					san = SanRedirect
 				}
+				if pathPrefixSafe(a.Text) {
+					san |= SanPath
+				}
+			} else if a := c.Kid(1); a != nil && pathPrefixNode(a) {
+				san |= SanPath
+			}
+			if san&SanPath == 0 {
+				e.Mark("weak-path:" + recv)
 			}
 			*out = append(*out, guard{recv, san, pos})
 		case "isdigit", "isalnum", "isnumeric":
@@ -422,6 +430,30 @@ func (e *Engine) guards(c *Node, pos bool, sc *scope, out *[]guard) {
 			}
 		}
 	}
+}
+
+func pathPrefixSafe(s string) bool {
+	return strings.HasSuffix(s, "/") || strings.HasSuffix(s, "\\")
+}
+
+func pathPrefixNode(n *Node) bool {
+	if n == nil {
+		return false
+	}
+	if n.Kind == KString {
+		return pathPrefixSafe(n.Text)
+	}
+	if n.Kind == KConcat || n.Kind == KOther {
+		for _, k := range n.Kids {
+			if k != nil && (k.Kind == KString && pathPrefixSafe(k.Text) || strings.Contains(k.Name, "sep") || k.Name == "sep") {
+				return true
+			}
+		}
+	}
+	if n.Kind == KMember && (n.Name == "sep" || strings.HasSuffix(n.Name, "sep")) {
+		return true
+	}
+	return false
 }
 
 func (e *Engine) isTainted(name string, sc *scope) bool {

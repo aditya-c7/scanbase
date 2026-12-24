@@ -139,8 +139,26 @@ func h(r *http.Request) {
   }
   os.ReadFile(p)
 }`
-	if hasRule(findingsFor(t, good), "go.path") {
-		t.Fatalf("cleaned+contained path should be safe: %#v", findingsFor(t, good))
+	if !hasRule(findingsFor(t, good), "go.path-prefix-bypass") && !hasRule(findingsFor(t, good), "go.path") {
+		t.Fatalf("prefix without separator must stay flagged: %#v", findingsFor(t, good))
+	}
+	safe := `package p
+import (
+  "net/http"
+  "os"
+  "path/filepath"
+  "strings"
+)
+func h(r *http.Request) {
+  base := "/data"
+  p := filepath.Clean(filepath.Join(base, r.URL.Query().Get("f")))
+  if !strings.HasPrefix(p, base+"/") {
+    return
+  }
+  os.ReadFile(p)
+}`
+	if hasRule(findingsFor(t, safe), "go.path") || hasRule(findingsFor(t, safe), "go.path-prefix-bypass") {
+		t.Fatalf("separator-aware prefix should be safe: %#v", findingsFor(t, safe))
 	}
 }
 

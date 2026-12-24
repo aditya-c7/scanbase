@@ -49,17 +49,18 @@ const (
 
 // Val is the abstract value of an expression.
 type Val struct {
-	Trust  Trust
-	Safe   San
-	Trace  []finding.TraceStep
-	Const  bool   // fully known at analysis time
-	Str    string // literal text seen while building the value
-	Prefix string // constant leading text
-	Built  bool   // assembled by concatenation or formatting
-	Type   string // canonical module, function or constructor path
-	Fields map[string]Val
-	Fn     *Node
-	scope  *scope
+	Trust    Trust
+	Safe     San
+	Trace    []finding.TraceStep
+	Const    bool   // fully known at analysis time
+	Str      string // literal text seen while building the value
+	Prefix   string // constant leading text
+	Built    bool   // assembled by concatenation or formatting
+	Type     string // canonical module, function or constructor path
+	Fields   map[string]Val
+	Fn       *Node
+	scope    *scope
+	WeakPath bool // prefix check without a trailing separator
 }
 
 // Tainted reports whether v carries data that is unsafe for class s.

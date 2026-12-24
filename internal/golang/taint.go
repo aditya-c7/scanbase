@@ -12,6 +12,7 @@ type taintVal struct {
 	tainted      bool
 	cleaned      bool
 	contained    bool
+	weakPrefix   bool
 	numeric      bool
 	htmlEscaped  bool
 	queryEscaped bool
@@ -54,6 +55,7 @@ func (e *taintEnv) merge(other *taintEnv) {
 		if v.tainted && cur.tainted {
 			cur.cleaned = cur.cleaned && v.cleaned
 			cur.contained = cur.contained && v.contained
+			cur.weakPrefix = cur.weakPrefix || v.weakPrefix
 			e.vars[k] = cur
 		}
 	}
@@ -576,13 +578,29 @@ func (a *analyzer) markContainment(cond ast.Expr, env *taintEnv) {
 				env.vars[id] = tv
 			}
 		}
-		if name == "HasPrefix" || name == "HasSuffix" || (recv == "filepath" && name == "Rel") || name == "Rel" {
-			for _, arg := range call.Args {
-				a.markContainedExpr(arg, env)
+		if (name == "HasPrefix" || name == "Contains") && len(call.Args) == 2 {
+			if lit, ok := isStringLit(call.Args[1]); ok && (lit == ".." || lit == "../" || lit == ".."+string(filepathSeparator())) {
+				if id := identName(call.Args[0]); id != "" {
+					tv := env.vars[id]
+					tv.contained = true
+					env.vars[id] = tv
+				}
 			}
-			if recv != "" && recv != "strings" && recv != "filepath" && recv != "bytes" && recv != "path" {
-				a.markContainedName(recv, env)
+		}
+		if name == "HasPrefix" && (recv == "strings" || recv == "") {
+			if len(call.Args) == 2 && prefixHasSep(call.Args[1], env) {
+				a.markContainedExpr(call.Args[0], env)
+			} else if len(call.Args) >= 1 {
+				a.markWeakPrefix(call.Args[0], env)
 			}
+			return true
+		}
+		if name == "Rel" && (recv == "filepath" || recv == "path" || recv == "") {
+			// Rel is only containment when the caller rejects ".." results.
+			return true
+		}
+		if name == "HasSuffix" {
+			return true
 		}
 		return true
 	})
@@ -610,6 +628,45 @@ func (a *analyzer) markContainedExpr(e ast.Expr, env *taintEnv) {
 		a.markContainedExpr(x.X, env)
 		a.markContainedExpr(x.Y, env)
 	}
+}
+
+func filepathSeparator() byte { return '/' }
+
+func prefixHasSep(e ast.Expr, env *taintEnv) bool {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if s, ok := isStringLit(x); ok {
+			return strings.HasSuffix(s, "/") || strings.HasSuffix(s, "\\")
+		}
+	case *ast.BinaryExpr:
+		if x.Op.String() == "+" {
+			return prefixHasSep(x.Y, env) || prefixHasSep(x.X, env)
+		}
+	case *ast.CallExpr:
+		_, name := callParts(x)
+		if name == "Clean" && len(x.Args) > 0 {
+			return prefixHasSep(x.Args[0], env)
+		}
+	case *ast.Ident:
+		// base + string(os.PathSeparator) is a BinaryExpr, not an ident
+	}
+	txt := exprString(e)
+	return strings.Contains(txt, "PathSeparator") || strings.Contains(txt, "Separator")
+}
+
+func (a *analyzer) markWeakPrefix(e ast.Expr, env *taintEnv) {
+	id := identName(e)
+	if id == "" {
+		if c, ok := e.(*ast.CallExpr); ok && len(c.Args) > 0 {
+			id = identName(c.Args[0])
+		}
+	}
+	if id == "" {
+		return
+	}
+	tv := env.vars[id]
+	tv.weakPrefix = true
+	env.vars[id] = tv
 }
 
 func (a *analyzer) markContainedName(name string, env *taintEnv) {

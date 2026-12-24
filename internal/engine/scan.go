@@ -7,10 +7,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aditya-c7/scanbase/internal/authflow"
 	"github.com/aditya-c7/scanbase/internal/combo"
 	"github.com/aditya-c7/scanbase/internal/finding"
 	"github.com/aditya-c7/scanbase/internal/gitdiff"
 	"github.com/aditya-c7/scanbase/internal/golang"
+	"github.com/aditya-c7/scanbase/internal/jwtdecode"
 	"github.com/aditya-c7/scanbase/internal/osv"
 	"github.com/aditya-c7/scanbase/internal/polyglot"
 	"github.com/aditya-c7/scanbase/internal/reach"
@@ -183,6 +185,8 @@ func scanOnce(opts ScanOptions) (ScanResult, error) {
 		if !golang.IsGoFile(f.Path) && !configOwned(f.Rel) {
 			out = append(out, polyglot.Analyze(f.Path, f.Content)...)
 		}
+		out = append(out, authflow.Analyze(f.Rel, f.Content)...)
+		out = append(out, jwtdecode.Analyze(f.Rel, f.Content)...)
 		perMatch[i] = secrets.ScanMatches(f.Path, f.Content)
 		for _, m := range perMatch[i] {
 			out = append(out, m.Finding)
